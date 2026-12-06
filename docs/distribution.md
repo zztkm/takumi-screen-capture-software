@@ -33,8 +33,23 @@ Windows で Rust stable（MSVC）、Visual Studio C++ Build Tools、Windows SDK�
 
 ## GitHub Releases と WinGet
 
-1. バージョン更新が `main` に入ってから、一致するタグを付けて push します。CI の確認後、対応する GitHub Release に `TSCS-Setup-x64.exe` を添付します。`-dev` と `-dev.N` はどちらも **Pre-release** として公開します。正式版を署名する場合は、署名後のインストーラーを添付します。
-2. WinGet には正式版を登録します。公開した EXE の HTTPS URL と SHA-256 を使い、[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) にマニフェストを提出します。ハッシュは `Get-FileHash -Algorithm SHA256 .\target\installer\TSCS-Setup-x64.exe` で確認できます（署名した場合は署名後のファイルを指定）。
-3. マニフェストではパッケージ ID を `zztkm.TakumiScreenCaptureSoftware`、表示名を `TSCS`、`InstallerType` を `inno`、`Scope` を `user`、`Architecture` を `x64` とします。WinGet が手動インストール済みの版を識別できるよう、`AppsAndFeaturesEntries` の `ProductCode` に `{59D11EBD-191A-46E4-9922-C10EBDDC0040}_is1` を指定します。これに対応する Inno Setup の `AppId` はバージョン間で固定します。
+バージョン更新が `main` に入ってから、`Cargo.toml` のバージョンと同じタグを付けて push します。通常のブランチへの push や PR では公開しません。
+
+```powershell
+git switch main
+git pull --ff-only
+git tag -a 2026.12.0-dev.1 -m "TSCS 2026.12.0-dev.1"
+git push origin refs/tags/2026.12.0-dev.1
+```
+
+上記はバージョンを `2026.12.0-dev.1` に更新した場合の例です。[Windows CI](../.github/workflows/windows.yml) が成功すると、未署名の `TSCS-Setup-x64.exe` を GitHub Release に添付し、SHA-256 をリリースノートに掲載します。タグが指すコミットが `main` に含まれていない場合は公開しません。
+
+`-dev` と `-dev.N` は **Pre-release** として公開します。接尾辞なしのタグを push すると正式版が公開されるため、正式公開を決めたときだけ付けてください。既存のリリースや添付ファイルは上書きしません。
+
+### WinGet
+
+WinGet には正式版を登録します。公開した EXE の HTTPS URL とリリースノートの SHA-256 を使い、[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) にマニフェストを提出します。
+
+マニフェストではパッケージ ID を `zztkm.TakumiScreenCaptureSoftware`、表示名を `TSCS`、`InstallerType` を `inno`、`Scope` を `user`、`Architecture` を `x64` とします。WinGet が手動インストール済みの版を識別できるよう、`AppsAndFeaturesEntries` の `ProductCode` に `{59D11EBD-191A-46E4-9922-C10EBDDC0040}_is1` を指定します。これに対応する Inno Setup の `AppId` はバージョン間で固定します。
 
 WinGet への登録はまだ行っていません。登録後は `winget install --id zztkm.TakumiScreenCaptureSoftware --exact` でインストールできます。

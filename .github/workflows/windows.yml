@@ -5,6 +5,8 @@ permissions:
 jobs:
   check:
     runs-on: windows-latest
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --all --check
@@ -13,6 +15,16 @@ jobs:
       - name: Test version and tag validation
         shell: powershell
         run: .\scripts\test-release-version.ps1
+      - name: Classify release tag
+        id: version
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
+          $version = ($metadata | ConvertFrom-Json).packages[0].version
+          $release = .\scripts\get-release-version.ps1 -PackageVersion $version -Tag $env:GITHUB_REF_NAME
+          "prerelease=$($release.IsPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Build installer
         shell: powershell
         run: |
@@ -26,3 +38,54 @@ jobs:
           name: TSCS-Setup-x64
           path: target/installer/TSCS-Setup-x64.exe
           if-no-files-found: error
+
+  release:
+    needs: check
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: TSCS-Setup-x64
+          path: dist
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          asset=dist/TSCS-Setup-x64.exe
+          flags=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "TSCS $tag" --generate-notes)
+          case "$IS_PRERELEASE" in
+            true) flags+=(--prerelease --latest=false) ;;
+            false) ;;
+            *) echo "::error::Missing or invalid release classification."; exit 1 ;;
+          esac
+
+          # Only release the same commit the installer was built from, after it lands on main.
+          tagged_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq .sha)
+          if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release tag no longer points to the checked commit."
+            exit 1
+          fi
+          relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+          case "$relation" in
+            identical|ahead) ;;
+            *) echo "::error::Release commit is not on main."; exit 1 ;;
+          esac
+
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .html_url")
+          if [[ -n "$existing" ]]; then
+            echo "Release $tag already exists; leaving it unchanged."
+            exit 0
+          fi
+
+          checksum=$(sha256sum "$asset")
+          printf -v notes 'Windows 10/11 (x64) 用の未署名インストーラーです。Windows が警告を表示する場合があります。\n\n**SHA-256 (`TSCS-Setup-x64.exe`):** `%s`' "${checksum%% *}"
+          gh release create "${flags[@]}" --notes "$notes" -- "$tag" "$asset"
