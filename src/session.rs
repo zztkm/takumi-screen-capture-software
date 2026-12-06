@@ -1,0 +1,510 @@
+//! Tray, selection and preview window lifecycle. Only an explicit command can start a capture.
+mod hotkeys;
+mod overlays;
+mod selection;
+mod shortcut_dialog;
+use crate::{
+    pixels::Pixels,
+    platform::{capture, clipboard, save_dialog},
+    png_file, redraw, set_capture, state,
+};
+use hotkeys::{Bindings, Registration, Shortcuts};
+use overlays::{hide_peek, overlay_proc, peek_proc, show_peek};
+use selection::{Mode, Selection};
+use std::{cell::RefCell, mem::size_of, rc::Rc};
+use windows::{
+    core::{w, Error, Result, HSTRING},
+    Win32::{
+        Foundation::*,
+        Graphics::Dwm::DwmFlush,
+        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+const TRAY: u32 = WM_APP + 1;
+pub const ALREADY_RUNNING: u32 = WM_APP + 2;
+const RETRY_TRAY: usize = 7;
+const QUICK: usize = 1;
+const EDIT: usize = 2;
+const RECENT: usize = 3;
+const QUIT: usize = 4;
+const SAVE_RECENT: usize = 5;
+const SETTINGS: usize = 6;
+struct Live {
+    main: HWND,
+    overlay: HWND,
+    peek: HWND,
+    previous: HWND,
+    work: RECT,
+    selection: Option<Selection>,
+    app_icon: HICON,
+    taskbar_created: u32,
+    saving: bool,
+    configuring: bool,
+    bindings: Bindings<Registration>,
+}
+thread_local! {static LIVE:RefCell<Option<Live>>=const{RefCell::new(None)};}
+fn with<T>(f: impl FnOnce(&mut Live) -> T) -> Option<T> {
+    LIVE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+pub fn active() -> bool {
+    with(|_| ()).is_some()
+}
+fn put<const N: usize>(s: &str, out: &mut [u16; N]) {
+    for (d, c) in out[..N - 1].iter_mut().zip(s.encode_utf16()) {
+        *d = c
+    }
+}
+unsafe fn icon(h: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: h,
+        uID: 1,
+        ..Default::default()
+    }
+}
+unsafe fn tip(h: HWND, msg: &str) {
+    let mut i = icon(h);
+    i.uFlags = NIF_INFO;
+    i.dwInfoFlags = NIIF_INFO;
+    put("Capture Studio", &mut i.szInfoTitle);
+    put(msg, &mut i.szInfo);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &i);
+}
+unsafe fn error(h: HWND, e: Error) {
+    let _ = MessageBoxW(
+        Some(h),
+        &HSTRING::from(e.to_string()),
+        w!("Capture Studio"),
+        MB_ICONERROR,
+    );
+}
+unsafe fn add_icon(main: HWND, app_icon: HICON) -> Result<()> {
+    let mut i = icon(main);
+    i.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    i.uCallbackMessage = TRAY;
+    i.hIcon = app_icon;
+    put("Capture Studio  ·  範囲撮影 / 注釈", &mut i.szTip);
+    if Shell_NotifyIconW(NIM_ADD, &i).as_bool() {
+        Ok(())
+    } else {
+        Shell_NotifyIconW(NIM_MODIFY, &i).ok()
+    }
+}
+pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
+    let mut windows = Vec::new();
+    for (class, proc, ex, cursor) in [
+        (
+            w!("CaptureStudioSelection"),
+            overlay_proc as unsafe extern "system" fn(_, _, _, _) -> _,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            IDC_CROSS,
+        ),
+        (
+            w!("CaptureStudioPreview"),
+            peek_proc,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            IDC_HAND,
+        ),
+    ] {
+        if RegisterClassW(&WNDCLASSW {
+            hInstance: ins,
+            lpszClassName: class,
+            lpfnWndProc: Some(proc),
+            hCursor: LoadCursorW(None, cursor)?,
+            ..Default::default()
+        }) == 0
+        {
+            return Err(Error::from_thread());
+        }
+        windows.push(CreateWindowExW(
+            ex,
+            class,
+            w!("Capture Studio"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(ins),
+            None,
+        )?);
+    }
+    add_icon(main, app_icon)?;
+    let mut warnings = Vec::new();
+    let current = Shortcuts::load().unwrap_or_else(|e| {
+        warnings.push(format!(
+            "設定を読み込めないため、既定のキーを使います。\n{}",
+            e.message()
+        ));
+        Shortcuts::default()
+    });
+    let bindings = Bindings::startup(current, |s| Registration::acquire(main, s));
+    for s in [current.quick, current.annotate] {
+        if !bindings.registered(s) {
+            warnings.push(format!("{s} を登録できません。"));
+        }
+    }
+    let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+    LIVE.with(|s| {
+        *s.borrow_mut() = Some(Live {
+            main,
+            overlay: windows[0],
+            peek: windows[1],
+            previous: HWND::default(),
+            work: RECT::default(),
+            selection: None,
+            app_icon,
+            taskbar_created,
+            saving: false,
+            configuring: false,
+            bindings,
+        })
+    });
+    if warnings.is_empty() {
+        tip(
+            main,
+            &format!(
+                "{}: 範囲をコピー　／　{}: 注釈付き撮影",
+                current.quick, current.annotate
+            ),
+        );
+    } else {
+        warnings.push("通知領域から撮影するか、「ショートカット設定」で変更してください。".into());
+        let _ = MessageBoxW(
+            None,
+            &HSTRING::from(warnings.join("\n")),
+            w!("Capture Studio"),
+            MB_ICONWARNING,
+        );
+    }
+    Ok(())
+}
+unsafe fn restore(previous: HWND) {
+    if !previous.is_invalid()
+        && IsWindow(Some(previous)).as_bool()
+        && IsWindowVisible(previous).as_bool()
+    {
+        let _ = SetForegroundWindow(previous);
+    }
+}
+unsafe fn start(mode: Mode, previous: HWND) -> Result<()> {
+    let Some((main, overlay, peek, busy)) = with(|s| {
+        (
+            s.main,
+            s.overlay,
+            s.peek,
+            s.selection.is_some() || s.saving || s.configuring,
+        )
+    }) else {
+        return Ok(());
+    };
+    if busy {
+        return Ok(());
+    }
+    if IsWindowVisible(main).as_bool() {
+        tip(
+            main,
+            "編集中です。コピーするか、エディターを閉じてから撮影してください。",
+        );
+        return Ok(());
+    }
+    hide_peek(peek);
+    let _ = DwmFlush();
+    let (r, work, image) = capture::freeze()?;
+    with(|s| {
+        s.previous = previous;
+        s.work = work;
+        s.selection = Some(Selection {
+            image,
+            start: None,
+            pos: (0, 0),
+            mode,
+        })
+    });
+    if let Err(e) = SetWindowPos(
+        overlay,
+        Some(HWND_TOPMOST),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_SHOWWINDOW,
+    ) {
+        with(|s| s.selection = None);
+        return Err(e);
+    }
+    let _ = SetForegroundWindow(overlay);
+    let _ = SetFocus(Some(overlay));
+    redraw(overlay);
+    Ok(())
+}
+unsafe fn cancel(focus: bool) {
+    if let Some(Some((h, prev))) = with(|s| s.selection.take().map(|_| (s.overlay, s.previous))) {
+        if GetCapture() == h {
+            let _ = ReleaseCapture();
+        }
+        let _ = ShowWindow(h, SW_HIDE);
+        if focus {
+            restore(prev)
+        }
+    }
+}
+unsafe fn show_editor(main: HWND, peek: HWND) {
+    hide_peek(peek);
+    let _ = ShowWindow(main, SW_RESTORE);
+    let _ = SetForegroundWindow(main);
+    redraw(main);
+}
+unsafe fn finish(p: (i32, i32)) -> Result<()> {
+    let Some(Some((s, h, prev, main, peek, work))) = with(|l| {
+        l.selection
+            .take()
+            .map(|s| (s, l.overlay, l.previous, l.main, l.peek, l.work))
+    }) else {
+        return Ok(());
+    };
+    if GetCapture() == h {
+        let _ = ReleaseCapture();
+    }
+    let _ = ShowWindow(h, SW_HIDE);
+    let selected = match s.complete(p) {
+        Ok(selected) => selected,
+        Err(e) => {
+            restore(prev);
+            return Err(e);
+        }
+    };
+    let Some((mode, cropped)) = selected else {
+        restore(prev);
+        return Ok(());
+    };
+    let image = Rc::new(cropped);
+    set_capture(image.clone());
+    if mode == Mode::Annotate {
+        show_editor(main, peek)
+    } else {
+        match clipboard::copy(main, &image) {
+            Ok(()) => {
+                restore(prev);
+                show_peek(peek, work)
+            }
+            Err(e) => {
+                show_editor(main, peek);
+                error(
+                    main,
+                    Error::new(
+                        e.code(),
+                        format!("コピーできませんでした。画像はエディターに残っています。\n{e}"),
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+pub unsafe fn copy_editor(h: HWND) {
+    let Some(img) = state(|s| s.ui.flattened()) else {
+        return;
+    };
+    match img.and_then(|image| clipboard::copy(h, &image)) {
+        Ok(()) => {
+            let _ = ShowWindow(h, SW_HIDE);
+            if let Some(prev) = with(|s| s.previous) {
+                restore(prev)
+            }
+        }
+        Err(e) => error(h,Error::new(e.code(),format!("コピーできませんでした。注釈は保持されています。再試行するか PNG で保存してください。\n{e}"))),
+    }
+}
+pub unsafe fn save_editor(h: HWND) {
+    if with(|s| std::mem::replace(&mut s.saving, true)) != Some(false) {
+        return;
+    }
+    let owner = IsWindowVisible(h).as_bool().then_some(h);
+    let result = save_dialog::choose_png(owner).and_then(|path| {
+        save_selected(path, || {
+            state(|s| s.ui.flattened())
+                .ok_or_else(|| Error::new(E_FAIL, "保存する画像がありません"))?
+        })
+    });
+    with(|s| s.saving = false);
+    match result {
+        Ok(true) => tip(h, "PNG を保存しました。"),
+        Ok(false) => {}
+        Err(e) => error(h, e),
+    }
+}
+fn save_selected(
+    path: Option<std::path::PathBuf>,
+    render: impl FnOnce() -> Result<Rc<Pixels>>,
+) -> Result<bool> {
+    let Some(path) = path else { return Ok(false) };
+    let image = render()?;
+    png_file::save(&path, &image).map_err(|e| {
+        Error::new(
+            E_FAIL,
+            format!(
+                "{} に保存できませんでした。画像はエディターに残っています。\n{e}",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(true)
+}
+unsafe fn menu(h: HWND) -> Result<()> {
+    let Some((quick, annotate)) = with(|s| {
+        if s.saving || s.configuring || s.selection.is_some() {
+            return None;
+        }
+        let label = |key| {
+            if s.bindings.registered(key) {
+                format!("{key}")
+            } else {
+                format!("{key} (未登録)")
+            }
+        };
+        Some((
+            label(s.bindings.current.quick),
+            label(s.bindings.current.annotate),
+        ))
+    })
+    .flatten() else {
+        return Ok(());
+    };
+    let previous = GetForegroundWindow();
+    let m = CreatePopupMenu()?;
+    let result = (|| -> Result<()> {
+        AppendMenuW(
+            m,
+            MF_STRING,
+            QUICK,
+            &HSTRING::from(format!("範囲をコピー\t{quick}")),
+        )?;
+        AppendMenuW(
+            m,
+            MF_STRING,
+            EDIT,
+            &HSTRING::from(format!("注釈付き撮影\t{annotate}")),
+        )?;
+        let has = state(|_| ()).is_some();
+        AppendMenuW(
+            m,
+            if has { MF_STRING } else { MF_GRAYED },
+            RECENT,
+            w!("直前の画像を開く"),
+        )?;
+        AppendMenuW(
+            m,
+            if has { MF_STRING } else { MF_GRAYED },
+            SAVE_RECENT,
+            w!("直前の画像を PNG で保存…"),
+        )?;
+        AppendMenuW(m, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(m, MF_STRING, SETTINGS, w!("ショートカット設定…"))?;
+        AppendMenuW(m, MF_STRING, QUIT, w!("終了"))?;
+        let mut p = POINT::default();
+        GetCursorPos(&mut p)?;
+        let _ = SetForegroundWindow(h);
+        let choice =
+            TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0 as usize;
+        let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
+        match choice {
+            QUICK => start(Mode::QuickCopy, previous)?,
+            EDIT => start(Mode::Annotate, previous)?,
+            RECENT => {
+                if let Some(peek) = with(|s| {
+                    s.previous = previous;
+                    s.peek
+                }) {
+                    show_editor(h, peek)
+                }
+            }
+            SAVE_RECENT if has => save_editor(h),
+            SETTINGS => {
+                if let Some(peek) = with(|s| {
+                    s.configuring = true;
+                    s.peek
+                }) {
+                    hide_peek(peek);
+                    let result = shortcut_dialog::show(h);
+                    with(|s| s.configuring = false);
+                    result?;
+                }
+            }
+            QUIT => {
+                let _ = DestroyWindow(h);
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    let _ = DestroyMenu(m);
+    result
+}
+pub unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if !active() {
+        return None;
+    }
+    let restart = with(|s| s.taskbar_created).unwrap_or(0);
+    if (msg == restart && restart != 0) || (msg == WM_TIMER && wp.0 == RETRY_TRAY) {
+        if let Some(icon) = with(|s| s.app_icon) {
+            if add_icon(h, icon).is_ok() {
+                let _ = KillTimer(Some(h), RETRY_TRAY);
+            } else {
+                SetTimer(Some(h), RETRY_TRAY, 2000, None);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+    match msg {
+        ALREADY_RUNNING => tip(h, "すでに通知領域で待機しています。"),
+        WM_HOTKEY => {
+            if let Some(mode) = with(|s| s.bindings.mode(wp.0)).flatten() {
+                if let Err(e) = start(mode, GetForegroundWindow()) {
+                    error(h, e);
+                }
+            }
+        }
+        TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => {
+            if let Err(e) = menu(h) {
+                error(h, e)
+            }
+        }
+        WM_CLOSE => {
+            let _ = ShowWindow(h, SW_HIDE);
+            if let Some(prev) = with(|s| s.previous) {
+                restore(prev)
+            }
+        }
+        WM_DESTROY => {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &icon(h));
+            if let Some((o, p)) = with(|s| (s.overlay, s.peek)) {
+                let _ = DestroyWindow(o);
+                let _ = DestroyWindow(p);
+            }
+            LIVE.with(|s| s.borrow_mut().take());
+            return None;
+        }
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancelling_save_does_not_render_or_write() {
+        assert!(!save_selected(None, || panic!("unexpected render on cancel")).unwrap());
+    }
+    #[test]
+    fn render_failure_preserves_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.png");
+        std::fs::write(&path, b"previous").unwrap();
+        assert!(save_selected(Some(path.clone()), || Err(Error::new(E_FAIL, "test"))).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    }
+}

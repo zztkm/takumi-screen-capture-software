@@ -1,0 +1,401 @@
+use super::selection::Mode;
+use std::fmt;
+use windows::{
+    core::{w, Error, Result, PCWSTR},
+    Win32::{Foundation::*, System::Registry::*, UI::Input::KeyboardAndMouse::*},
+};
+
+const CTRL: u8 = MOD_CONTROL.0 as u8;
+const SHIFT: u8 = MOD_SHIFT.0 as u8;
+const ALT: u8 = MOD_ALT.0 as u8;
+pub(super) const MODIFIERS: &[(u8, &str)] = &[
+    (0, "なし"),
+    (CTRL, "Ctrl"),
+    (ALT, "Alt"),
+    (SHIFT, "Shift"),
+    (CTRL | SHIFT, "Ctrl+Shift"),
+    (CTRL | ALT, "Ctrl+Alt"),
+    (ALT | SHIFT, "Alt+Shift"),
+    (CTRL | ALT | SHIFT, "Ctrl+Alt+Shift"),
+];
+const F1: u8 = VK_F1.0 as u8;
+const F11: u8 = VK_F11.0 as u8; // F12 is reserved for debuggers by Windows.
+const PRINT: u8 = VK_SNAPSHOT.0 as u8;
+pub(super) fn keys() -> impl Iterator<Item = u8> {
+    (b'A'..=b'Z')
+        .chain(b'0'..=b'9')
+        .chain(F1..=F11)
+        .chain([PRINT])
+}
+pub(super) fn key_name(key: u8) -> String {
+    match key {
+        F1..=F11 => format!("F{}", key - F1 + 1),
+        PRINT => "PrintScreen".into(),
+        _ => char::from(key).to_string(),
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Shortcut {
+    pub modifiers: u8,
+    pub key: u8,
+}
+impl Shortcut {
+    // A stable, unique RegisterHotKey ID per chord (not per action). This lets
+    // us keep unchanged bindings registered, even when the two actions swap.
+    fn id(self) -> u16 {
+        u16::from_be_bytes([self.modifiers, self.key])
+    }
+    fn validate(self) -> Result<()> {
+        if !MODIFIERS.iter().any(|&(m, _)| m == self.modifiers) || !keys().any(|k| k == self.key) {
+            return Err(Error::new(E_INVALIDARG, "対応していないキーです。"));
+        }
+        if matches!(self.key, b'A'..=b'Z' | b'0'..=b'9') && self.modifiers & (CTRL | ALT) == 0 {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "文字や数字には Ctrl または Alt を組み合わせてください。",
+            ));
+        }
+        if self.modifiers == CTRL && matches!(self.key, b'C' | b'S' | b'Z') {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "Ctrl+C、Ctrl+S、Ctrl+Z は編集に使うため、撮影には割り当てられません。",
+            ));
+        }
+        Ok(())
+    }
+}
+impl fmt::Display for Shortcut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((_, name)) = MODIFIERS
+            .iter()
+            .find(|&&(m, _)| m != 0 && m == self.modifiers)
+        {
+            write!(f, "{name}+")?;
+        }
+        f.write_str(&key_name(self.key))
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Shortcuts {
+    pub quick: Shortcut,
+    pub annotate: Shortcut,
+}
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            quick: Shortcut {
+                modifiers: CTRL | SHIFT,
+                key: b'C',
+            },
+            annotate: Shortcut {
+                modifiers: CTRL | SHIFT,
+                key: VK_F8.0 as u8,
+            },
+        }
+    }
+}
+impl Shortcuts {
+    fn validate(self) -> Result<()> {
+        self.quick.validate()?;
+        self.annotate.validate()?;
+        if self.quick == self.annotate {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "2つの撮影操作には別々のショートカットを選んでください。",
+            ));
+        }
+        Ok(())
+    }
+    fn packed(self) -> u32 {
+        u32::from(self.quick.id()) | (u32::from(self.annotate.id()) << 16)
+    }
+    fn unpack(value: u32) -> Result<Self> {
+        let [q, qm, a, am] = value.to_le_bytes();
+        let pair = Self {
+            quick: Shortcut {
+                modifiers: qm,
+                key: q,
+            },
+            annotate: Shortcut {
+                modifiers: am,
+                key: a,
+            },
+        };
+        pair.validate()?;
+        Ok(pair)
+    }
+    pub fn load() -> Result<Self> {
+        Self::load_from(STORE_KEY)
+    }
+    fn load_from(subkey: PCWSTR) -> Result<Self> {
+        let mut value = 0u32;
+        let mut size = size_of_val(&value) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey,
+                STORE_VALUE,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut value).cast()),
+                Some(&mut size),
+            )
+        };
+        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(Self::default());
+        }
+        status.ok()?;
+        Self::unpack(value)
+    }
+    pub fn save(self) -> Result<()> {
+        self.save_to(STORE_KEY)
+    }
+    fn save_to(self, subkey: PCWSTR) -> Result<()> {
+        let value = self.packed();
+        // One value for both bindings: never persist half of an update.
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                subkey,
+                STORE_VALUE,
+                REG_DWORD.0,
+                Some((&raw const value).cast()),
+                size_of_val(&value) as u32,
+            )
+            .ok()
+            .map_err(|e| Error::new(e.code(), format!("設定を保存できませんでした。以前のショートカットは変更されていません。\n{}", e.message())))
+        }
+    }
+}
+const STORE_KEY: PCWSTR = w!("Software\\Capture Studio");
+const STORE_VALUE: PCWSTR = w!("CaptureShortcutsV1");
+
+pub(super) struct Registration {
+    window: HWND,
+    id: i32,
+}
+impl Registration {
+    pub fn acquire(window: HWND, shortcut: Shortcut) -> Result<Self> {
+        let id = i32::from(shortcut.id());
+        unsafe {
+            RegisterHotKey(
+                Some(window),
+                id,
+                HOT_KEY_MODIFIERS(shortcut.modifiers.into()) | MOD_NOREPEAT,
+                shortcut.key.into(),
+            )
+        }
+        .map_err(|e| {
+            Error::new(
+                e.code(),
+                format!("{shortcut} を登録できません。別の組み合わせを試してください。"),
+            )
+        })?;
+        Ok(Self { window, id })
+    }
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.window), self.id);
+        }
+    }
+}
+
+pub(super) struct Bindings<R> {
+    pub current: Shortcuts,
+    active: Vec<(Shortcut, R)>,
+}
+impl<R> Bindings<R> {
+    pub fn startup(current: Shortcuts, mut acquire: impl FnMut(Shortcut) -> Result<R>) -> Self {
+        let active = [current.quick, current.annotate]
+            .into_iter()
+            .filter_map(|s| acquire(s).ok().map(|r| (s, r)))
+            .collect();
+        Self { current, active }
+    }
+    pub fn registered(&self, key: Shortcut) -> bool {
+        self.active.iter().any(|(s, _)| *s == key)
+    }
+    pub fn mode(&self, id: usize) -> Option<Mode> {
+        let &(s, _) = self
+            .active
+            .iter()
+            .find(|(s, _)| usize::from(s.id()) == id)?;
+        Some(if self.current.quick == s {
+            Mode::QuickCopy
+        } else {
+            Mode::Annotate
+        })
+    }
+    pub fn apply(
+        &mut self,
+        wanted: Shortcuts,
+        mut acquire: impl FnMut(Shortcut) -> Result<R>,
+        save: impl FnOnce(Shortcuts) -> Result<()>,
+    ) -> Result<()> {
+        wanted.validate()?;
+        let keys = [wanted.quick, wanted.annotate];
+        let mut staged = Vec::new();
+        for s in keys {
+            if !self.registered(s) {
+                staged.push((s, acquire(s)?));
+            }
+        }
+        // On either failure, only the new registrations drop; old keys still work.
+        save(wanted)?;
+        self.active.retain(|(s, _)| keys.contains(s));
+        self.active.extend(staged);
+        self.current = wanted;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, collections::HashSet};
+    #[test]
+    fn settings_roundtrip_and_validation() {
+        let defaults = Shortcuts::default();
+        assert_eq!(defaults.quick.to_string(), "Ctrl+Shift+C");
+        assert_eq!(defaults.annotate.to_string(), "Ctrl+Shift+F8");
+        assert_eq!(Shortcuts::unpack(defaults.packed()).unwrap(), defaults);
+        for (m, k) in [(CTRL | ALT, b'3'), (ALT, b'Z'), (0, PRINT), (SHIFT, F11)] {
+            let s = Shortcuts {
+                quick: Shortcut {
+                    modifiers: m,
+                    key: k,
+                },
+                ..defaults
+            };
+            assert_eq!(Shortcuts::unpack(s.packed()).unwrap(), s);
+        }
+        for (m, k) in [
+            (SHIFT, b'A'),
+            (0, b'9'),
+            (CTRL, b'C'),
+            (CTRL, F11 + 1),
+            (0xff, F1),
+        ] {
+            assert!(Shortcut {
+                modifiers: m,
+                key: k
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(Shortcuts {
+            quick: defaults.annotate,
+            ..defaults
+        }
+        .validate()
+        .is_err());
+    }
+    #[test]
+    fn first_run_save_and_reload_in_a_private_registry_key() -> Result<()> {
+        use windows::{core::HSTRING, Win32::System::Com::CoCreateGuid};
+        let path = HSTRING::from(format!("Software\\CaptureStudioTest-{:?}", unsafe {
+            CoCreateGuid()?
+        }));
+        let key = PCWSTR(path.as_ptr());
+        struct Cleanup(PCWSTR);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, self.0);
+                }
+            }
+        }
+        let _cleanup = Cleanup(key);
+        let s = Shortcuts::default();
+        assert_eq!(Shortcuts::load_from(key)?, s);
+        let swapped = Shortcuts {
+            quick: s.annotate,
+            annotate: s.quick,
+        };
+        swapped.save_to(key)?;
+        assert_eq!(Shortcuts::load_from(key)?, swapped);
+        s.save_to(key)?;
+        assert_eq!(Shortcuts::load_from(key)?, s);
+        Ok(())
+    }
+    struct Lease<'a>(u16, &'a RefCell<HashSet<u16>>);
+    impl Drop for Lease<'_> {
+        fn drop(&mut self) {
+            assert!(self.1.borrow_mut().remove(&self.0));
+        }
+    }
+    #[test]
+    fn conflict_or_save_failure_releases_only_staged_keys() {
+        let held = RefCell::new(HashSet::new());
+        let acquire = |s: Shortcut| {
+            if held.borrow_mut().insert(s.id()) {
+                Ok(Lease(s.id(), &held))
+            } else {
+                Err(Error::new(E_FAIL, "busy"))
+            }
+        };
+        let original = Shortcuts::default();
+        let next = Shortcuts {
+            quick: Shortcut {
+                modifiers: ALT,
+                key: b'A',
+            },
+            annotate: Shortcut {
+                modifiers: ALT,
+                key: b'B',
+            },
+        };
+        let mut live = Bindings::startup(original, acquire);
+        let other_app = acquire(next.annotate).unwrap();
+        assert!(live
+            .apply(next, acquire, |_| panic!("must not save"))
+            .is_err());
+        drop(other_app);
+        assert!(live
+            .apply(next, acquire, |_| Err(Error::new(E_FAIL, "denied")))
+            .is_err());
+        assert_eq!(live.current, original);
+        assert_eq!(
+            held.borrow().clone(),
+            HashSet::from([original.quick.id(), original.annotate.id()])
+        );
+        live.apply(next, acquire, |_| Ok(())).unwrap();
+        assert_eq!(
+            held.borrow().clone(),
+            HashSet::from([next.quick.id(), next.annotate.id()])
+        );
+        assert_eq!(live.mode(original.quick.id().into()), None);
+        let swapped = Shortcuts {
+            quick: next.annotate,
+            annotate: next.quick,
+        };
+        live.apply(swapped, |_| panic!("already held"), |_| Ok(()))
+            .unwrap();
+        assert_eq!(live.mode(next.quick.id().into()), Some(Mode::Annotate));
+    }
+    #[test]
+    fn retry_unavailable_startup_key_without_releasing_working_one() {
+        let s = Shortcuts::default();
+        let mut live = Bindings::startup(s, |k| {
+            if k == s.quick {
+                Err(Error::new(E_FAIL, "busy"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!live.registered(s.quick));
+        assert!(live.registered(s.annotate));
+        live.apply(
+            s,
+            |k| {
+                assert_eq!(k, s.quick);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(live.registered(s.quick));
+    }
+}
