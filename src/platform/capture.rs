@@ -1,4 +1,5 @@
 use crate::pixels::Pixels;
+use capture_studio::drag::CaptureRegion;
 use windows::{
     core::{Error, Result},
     Win32::{Foundation::*, Graphics::Gdi::*},
@@ -19,8 +20,8 @@ fn bitmap_info(w: u32, h: u32) -> BITMAPINFO {
     }
 }
 
-/// The monitor and all GDI resources are accessed only for an explicit capture request.
-pub unsafe fn freeze() -> Result<(RECT, RECT, Pixels)> {
+/// Query geometry only. No screen pixels are read while starting a drag.
+pub unsafe fn monitor_at_cursor() -> Result<(RECT, RECT)> {
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut pos = POINT::default();
     GetCursorPos(&mut pos)?;
@@ -29,9 +30,20 @@ pub unsafe fn freeze() -> Result<(RECT, RECT, Pixels)> {
         ..Default::default()
     };
     GetMonitorInfoW(MonitorFromPoint(pos, MONITOR_DEFAULTTONEAREST), &mut mon).ok()?;
-    let r = mon.rcMonitor;
-    let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+    Ok((mon.rcMonitor, mon.rcWork))
+}
+
+/// Read just the committed rectangle, after the selection window has been hidden.
+pub unsafe fn grab(monitor: RECT, committed: CaptureRegion) -> Result<Pixels> {
+    let r = committed.into_region();
+    let (w, h) = (r.w, r.h);
     let len = Pixels::len_for(w, h)?;
+    let offset = |origin: i32, local: u32| {
+        i32::try_from(i64::from(origin) + i64::from(local))
+            .map_err(|_| Error::new(E_INVALIDARG, "撮影位置が対応範囲外です"))
+    };
+    let x = offset(monitor.left, r.x)?;
+    let y = offset(monitor.top, r.y)?;
     let screen = GetDC(None);
     if screen.is_invalid() {
         return Err(Error::from_thread());
@@ -61,8 +73,8 @@ pub unsafe fn freeze() -> Result<(RECT, RECT, Pixels)> {
                 w as i32,
                 h as i32,
                 Some(screen),
-                r.left,
-                r.top,
+                x,
+                y,
                 SRCCOPY | CAPTUREBLT,
             )
             .and_then(|()| {
@@ -85,7 +97,7 @@ pub unsafe fn freeze() -> Result<(RECT, RECT, Pixels)> {
         let _ = DeleteDC(dc);
     }
     ReleaseDC(None, screen);
-    Ok((r, mon.rcWork, result?))
+    result
 }
 pub unsafe fn blit(dc: HDC, img: &Pixels, r: RECT) {
     let (w, h) = img.size();

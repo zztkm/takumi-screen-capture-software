@@ -60,18 +60,9 @@ pub(super) unsafe extern "system" fn overlay_proc(
             let dc = BeginPaint(h, &mut ps);
             with(|l| {
                 if let Some(s) = &l.selection {
-                    let (w, ht) = s.image.size();
-                    capture::blit(
-                        dc,
-                        &s.image,
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: w as i32,
-                            bottom: ht as i32,
-                        },
-                    );
-                    let region = s.region(s.pos);
+                    // The compositor blends this tint over the living desktop. No screenshot yet.
+                    FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+                    let region = s.drag.preview();
                     if let Some(r) = region {
                         let mut box_ = RECT {
                             left: r.x as i32,
@@ -98,7 +89,7 @@ pub(super) unsafe extern "system" fn overlay_proc(
                             }
                         )
                     };
-                    let x = w as i32 / 2;
+                    let x = (s.monitor.right - s.monitor.left) / 2;
                     label(
                         dc,
                         RECT {
@@ -114,21 +105,16 @@ pub(super) unsafe extern "system" fn overlay_proc(
             let _ = EndPaint(h, &ps);
         }
         WM_LBUTTONDOWN => {
-            with(|l| {
-                if let Some(s) = &mut l.selection {
-                    s.start = Some(point(lp));
-                    s.pos = point(lp);
-                }
-            });
-            let _ = SetCapture(h);
-            redraw(h);
+            if with(|l| l.selection.as_mut().map(|s| s.drag.begin(point(lp)))) == Some(Some(())) {
+                let _ = SetCapture(h);
+                redraw(h);
+            }
         }
         WM_MOUSEMOVE => {
             if with(|l| {
-                l.selection.as_mut().is_some_and(|s| {
-                    s.pos = point(lp);
-                    s.start.is_some()
-                })
+                l.selection
+                    .as_mut()
+                    .is_some_and(|s| s.drag.move_to(point(lp)))
             }) == Some(true)
             {
                 redraw(h)
@@ -142,7 +128,7 @@ pub(super) unsafe extern "system" fn overlay_proc(
             }
         }
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => cancel(true),
-        WM_RBUTTONUP | WM_CLOSE => cancel(true),
+        WM_RBUTTONUP | WM_CLOSE | WM_DISPLAYCHANGE => cancel(true),
         WM_CANCELMODE | WM_CAPTURECHANGED => cancel(false),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => cancel(false),
         _ => return DefWindowProcW(h, msg, wp, lp),

@@ -16,25 +16,28 @@ case ${1:-} in
     if [[ $1 == kani ]]; then
       kani -j 3 --output-format terse src/lib.rs
     else
-      cp src/pixels.rs original.rs
       check_mutation() {
-        local harness=$1 old=$2 new=$3 check=$4
-        python3 - "$old" "$new" <<'PY'
+        local file=$1 harness=$2 old=$3 new=$4 check=$5
+        cp "$file" original.rs
+        python3 - "$file" "$old" "$new" <<'PY'
 from pathlib import Path
 import sys
-s = Path('original.rs').read_text()
-old, new = sys.argv[1:]
+file, old, new = sys.argv[1:]
+p = Path(file)
+s = p.read_text()
 assert s.count(old) == 1
-Path('src/pixels.rs').write_text(s.replace(old, new))
+p.write_text(s.replace(old, new))
 PY
         if kani --harness "$harness" src/lib.rs > result.log 2>&1; then
           echo "ERROR: $harness did not detect the fault" >&2; exit 1
         fi
-        grep -F "Failed Checks: assertion failed: $check" result.log || { cat result.log; exit 1; }
+        grep -F -e "Failed Checks: \"$check\"" -e "Failed Checks: assertion failed: $check" result.log || { cat result.log; exit 1; }
+        mv original.rs "$file"
       }
-      check_mutation drag_membership 'right > x &&' 'right >= x &&' 'r.w > 0'
-      check_mutation image_length 'n > 128' 'n >= 128' 'pixels == 0 || pixels >'
-      check_mutation crop_on_two_rows '*a = 255' '*a = 254' 'img.bytes()[to + 3] == 255'
+      check_mutation src/drag.rs read_requires_hidden_overlay 'wait_for_frame()?;' 'let _ = wait_for_frame();' 'read after a failed compositor wait'
+      check_mutation src/pixels.rs drag_membership 'right > x &&' 'right >= x &&' 'r.w > 0'
+      check_mutation src/pixels.rs image_length 'n > 128' 'n >= 128' 'pixels == 0 || pixels >'
+      check_mutation src/pixels.rs crop_on_two_rows '*a = 255' '*a = 254' 'img.bytes()[to + 3] == 255'
     fi
     ;;
   *) echo "Usage: bash $0 {miri|kani|negative}" >&2; exit 2 ;;

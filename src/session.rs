@@ -8,6 +8,7 @@ use crate::{
     platform::{capture, clipboard, save_dialog},
     png_file, redraw, set_capture, state,
 };
+use capture_studio::drag::Drag;
 use hotkeys::{Bindings, Registration, Shortcuts};
 use overlays::{hide_peek, overlay_proc, peek_proc, show_peek};
 use selection::{Mode, Selection};
@@ -34,7 +35,6 @@ struct Live {
     overlay: HWND,
     peek: HWND,
     previous: HWND,
-    work: RECT,
     selection: Option<Selection>,
     app_icon: HICON,
     taskbar_created: u32,
@@ -96,7 +96,7 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
         (
             w!("CaptureStudioSelection"),
             overlay_proc as unsafe extern "system" fn(_, _, _, _) -> _,
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             IDC_CROSS,
         ),
         (
@@ -131,6 +131,8 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             None,
         )?);
     }
+    // Nonzero opacity keeps the whole overlay hittable for mouse input while the desktop stays live.
+    SetLayeredWindowAttributes(windows[0], COLORREF(0), 96, LWA_ALPHA)?;
     add_icon(main, app_icon)?;
     let mut warnings = Vec::new();
     let current = Shortcuts::load().unwrap_or_else(|e| {
@@ -153,7 +155,6 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             overlay: windows[0],
             peek: windows[1],
             previous: HWND::default(),
-            work: RECT::default(),
             selection: None,
             app_icon,
             taskbar_created,
@@ -210,16 +211,15 @@ unsafe fn start(mode: Mode, previous: HWND) -> Result<()> {
         );
         return Ok(());
     }
+    let (r, work) = capture::monitor_at_cursor()?;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
     hide_peek(peek);
-    let _ = DwmFlush();
-    let (r, work, image) = capture::freeze()?;
     with(|s| {
         s.previous = previous;
-        s.work = work;
         s.selection = Some(Selection {
-            image,
-            start: None,
-            pos: (0, 0),
+            monitor: r,
+            work,
+            drag: Drag::new(w as u32, h as u32),
             mode,
         })
     });
@@ -228,8 +228,8 @@ unsafe fn start(mode: Mode, previous: HWND) -> Result<()> {
         Some(HWND_TOPMOST),
         r.left,
         r.top,
-        r.right - r.left,
-        r.bottom - r.top,
+        w,
+        h,
         SWP_SHOWWINDOW,
     ) {
         with(|s| s.selection = None);
@@ -241,15 +241,7 @@ unsafe fn start(mode: Mode, previous: HWND) -> Result<()> {
     Ok(())
 }
 unsafe fn cancel(focus: bool) {
-    if let Some(Some((h, prev))) = with(|s| s.selection.take().map(|_| (s.overlay, s.previous))) {
-        if GetCapture() == h {
-            let _ = ReleaseCapture();
-        }
-        let _ = ShowWindow(h, SW_HIDE);
-        if focus {
-            restore(prev)
-        }
-    }
+    let _ = end_selection(None, focus);
 }
 unsafe fn show_editor(main: HWND, peek: HWND) {
     hide_peek(peek);
@@ -258,37 +250,54 @@ unsafe fn show_editor(main: HWND, peek: HWND) {
     redraw(main);
 }
 unsafe fn finish(p: (i32, i32)) -> Result<()> {
-    let Some(Some((s, h, prev, main, peek, work))) = with(|l| {
+    end_selection(Some(p), true)
+}
+unsafe fn end_selection(release: Option<(i32, i32)>, restore_on_cancel: bool) -> Result<()> {
+    // Remove selection first so reentrant capture/focus notifications cannot finish it again.
+    let Some(Some((mut s, h, prev, main, peek))) = with(|l| {
         l.selection
             .take()
-            .map(|s| (s, l.overlay, l.previous, l.main, l.peek, l.work))
+            .map(|s| (s, l.overlay, l.previous, l.main, l.peek))
     }) else {
         return Ok(());
     };
     if GetCapture() == h {
         let _ = ReleaseCapture();
     }
-    let _ = ShowWindow(h, SW_HIDE);
-    let selected = match s.complete(p) {
-        Ok(selected) => selected,
+    let captured = s.drag.finish_with_capture(
+        release,
+        || {
+            let _ = ShowWindow(h, SW_HIDE);
+            // ShowWindow returns previous visibility, not a success flag.
+            if IsWindowVisible(h).as_bool() {
+                return Err(Error::new(E_FAIL, "範囲選択画面を閉じられませんでした"));
+            }
+            Ok(())
+        },
+        || DwmFlush(),
+        |committed| capture::grab(s.monitor, committed),
+    );
+    let image = match captured {
+        Ok(Some(image)) => Rc::new(image),
+        Ok(None) => {
+            if restore_on_cancel {
+                restore(prev);
+            }
+            return Ok(());
+        }
         Err(e) => {
             restore(prev);
             return Err(e);
         }
     };
-    let Some((mode, cropped)) = selected else {
-        restore(prev);
-        return Ok(());
-    };
-    let image = Rc::new(cropped);
     set_capture(image.clone());
-    if mode == Mode::Annotate {
+    if s.mode == Mode::Annotate {
         show_editor(main, peek)
     } else {
         match clipboard::copy(main, &image) {
             Ok(()) => {
                 restore(prev);
-                show_peek(peek, work)
+                show_peek(peek, s.work)
             }
             Err(e) => {
                 show_editor(main, peek);

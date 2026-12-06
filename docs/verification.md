@@ -1,6 +1,25 @@
 # 検証レポート：撮影範囲、出力、設定の失敗時整合性
 
-基準は `main@8a00a19`（開始時の変更なし）。Windows/MSVC で従来の14テスト、fmt、Clippy、debug build がすべて通るところから開始した。検証で **2件の欠陥**を再現・修正した。修正後は Windows で22テスト、Linux で同じ画像コアの5テストが成功した。以下はローカル実測であり、GitHub Actions や対話操作の結果ではない。
+## 現行方式：マウスを離してから撮影
+
+選択中は半透明の枠を表示するだけで、画素は取得しない。有効な左ボタン解放を受けたら、選択画面を隠し、`DwmFlush` の成功後に選んだ矩形だけを `BitBlt` で取得する。
+
+[`src/drag.rs`](../src/drag.rs) は Win32 から独立した、実アプリと共通の選択状態を持つ。プレビューは `Region` のみを返す。`platform/capture.rs::grab` が受け取る `CaptureRegion` は、`Drag::end` に解放座標を渡し、始点と非空の矩形が揃った場合にだけ作られる。
+
+Kani 0.68.0 / CBMC 6.11.0 で既存分を含む5ハーネスが成功した。撮影確定に関わる検証は次のとおり。
+
+| ハーネス | 検証した性質 |
+|---|---|
+| `only_valid_release_commits_once` | 任意のモニター寸法・開始位置・途中の移動位置・解放位置（またはキャンセル）。矩形は解放位置から決まり、キャンセル・未開始・空範囲では撮影要求が出ず、同じドラッグを二重に確定しない。矩形の非空性・所属条件は `drag_membership` が検査する。 |
+| `read_requires_hidden_overlay` | 実アプリが呼ぶ `Drag::finish_with_capture` を対象に、任意のドラッグ入力と、非表示・合成待ち・画素取得の成否を組み合わせる。各処理の呼び出し順と回数、失敗の伝播、成功時だけ画像を返すこと、失敗後に遅れて届いた解放で再撮影しないことを検査する（0/393 failed）。 |
+
+`bash scripts/verify-core.sh kani` で実行できる。`negative` は隔離コピーで合成待ちのエラーを無視する変更を入れ、`read after a failed compositor wait` の失敗を確認する。通常の `cargo test` にも合成待ち失敗時の回帰テストがある。
+
+形式検証では Win32 呼び出しを成否のある処理としてモデル化している。実際の Win32 イベントの配送、`DwmFlush` 後に見えるフレーム、選択枠の写り込みがないことまでは保証しない。そこは [実機チェックリスト](acceptance.md) で確認する。
+
+## 旧方式の検証記録
+
+以下は撮影開始時にモニターを静止画にしていた時点の記録。基準は `main@8a00a19`（開始時の変更なし）。Windows/MSVC で従来の14テスト、fmt、Clippy、debug build がすべて通るところから開始した。検証で **2件の欠陥**を再現・修正した。修正後は Windows で22テスト、Linux で同じ画像コアの5テストが成功した。以下はローカル実測であり、GitHub Actions や対話操作の結果ではない。
 
 ## 何を仕様としたか
 
@@ -99,15 +118,47 @@ $env:PATH="$(Resolve-Path target/verification/tools/bin);$env:PATH"
 
 比較元は `git archive 8a00a19` を**別の空ディレクトリ**に展開して、そこで上記スクリプト内の `cargo mutants` コマンドを実行する（regex は旧名 `Pixels::info` も含む）。プロジェクト全体にランダムな変異を入れて Windows API 呼び出しまで試すコマンドではない。
 
-Linux/WSL のコア検証（GUI バイナリはビルドしない）。依存導入は必要な場合のみ、ユーザー用の検証環境で：
+### WSL で Kani を実行する
+
+動作確認環境は **WSL の Ubuntu 24.04（x86_64）／Kani 0.68.0**。Ubuntu 自体が必須というわけではない。Windows ネイティブではなく WSL 側で実行し、検証するのは Win32 に依存しない `src/lib.rs` のコードだけ。
+
+**Windows 側（PowerShell、リポジトリ直下）：**
+
+```powershell
+wsl --list --verbose
+wsl -d Ubuntu-24.04
+```
+
+`-d` の値は一覧に表示される名前に合わせる。Ubuntu 24.04 が未導入なら `wsl --install -d Ubuntu-24.04` で導入できる。
+
+**WSL 側（Bash、`Cargo.toml` と `scripts/` があるディレクトリ）：** Rust/Cargo は WSL 側に `rustup` で用意する。必要なら `cd "$(wslpath 'C:\path\to\repo')"` で移動する（パスは実際の場所に置き換える）。
+
+```bash
+# 初回のみ。すでに Kani 0.68.0 を導入済みなら不要。
+cargo install --locked --version 0.68.0 kani-verifier
+cargo kani setup
+
+kani --version
+bash scripts/verify-core.sh kani
+# 任意：意図的な不具合を検出できるか確認（Python 3 が必要）
+bash scripts/verify-core.sh negative
+```
+
+`kani` が見つからない場合は、まず WSL 側の `~/.cargo/bin` が `PATH` にあるか確認する。`~/.kani/kani-0.68.0/bin` に展開済みで `kani` コマンドだけがない環境では、次の設定を現在の Bash に限って使える。
+
+```bash
+export PATH="$HOME/.kani/kani-0.68.0/bin:$PATH"
+kani() { kani-driver "$@"; }
+export -f kani
+```
+
+検証スクリプトは WSL 側の一時ディレクトリにソースをコピーし、終了時に削除する。`negative` が変更するのもコピーだけ。
+
+### Linux / WSL でコアテストと Miri を実行する
 
 ```sh
 cargo test --locked --lib
-cargo install --locked --version 0.68.0 kani-verifier
-cargo kani setup
 rustup toolchain install nightly-2026-11-21 --profile minimal --component miri --component rust-src
-bash scripts/verify-core.sh kani
-bash scripts/verify-core.sh negative
 bash scripts/verify-core.sh miri
 ```
 
