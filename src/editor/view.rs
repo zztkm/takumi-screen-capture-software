@@ -236,9 +236,10 @@ impl Editor {
         p.fill(Box2(0., h - 30., w, 30.), 0xfafafa);
         p.fill(Box2(0., h - 30., w, 1.), LINE);
         p.dot((21., h - 14.), 3.5, 0x27875c);
+        let (width, height) = self.source.size();
         p.text(
             Box2(33., h - 29., 270., 28.),
-            &format!("キャプチャ  /  {} × {} px", self.source.w, self.source.h),
+            &format!("キャプチャ  /  {width} × {height} px"),
             12,
             false,
             MUTED,

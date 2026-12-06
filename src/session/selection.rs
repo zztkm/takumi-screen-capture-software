@@ -24,6 +24,7 @@ impl Selection {
         self.region(end)
             .map(|r| self.image.crop(r).map(|img| (self.mode, img)))
             .transpose()
+            .map_err(Into::into)
     }
 }
 

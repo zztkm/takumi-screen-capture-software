@@ -2,7 +2,7 @@
 mod editor;
 mod gpu;
 mod icon;
-mod pixels;
+use capture_studio::pixels;
 mod platform;
 mod png_file;
 mod session;

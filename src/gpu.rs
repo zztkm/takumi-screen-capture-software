@@ -200,7 +200,7 @@ pub fn offscreen(w: u32, h: u32, draw: impl FnOnce(&mut Pen) -> Result<()>) -> R
         drop(rt);
         let mut bytes = vec![0; len];
         dst.CopyPixels(std::ptr::null(), w * 4, &mut bytes)?;
-        Pixels::new(w, h, bytes)
+        Ok(Pixels::new(w, h, bytes)?)
     }
 }
 impl Pen<'_> {
@@ -208,13 +208,14 @@ impl Pen<'_> {
         unsafe {
             let key = Rc::downgrade(src);
             if !self.image.as_ref().is_some_and(|(k, _)| k.ptr_eq(&key)) {
+                let (w, h) = src.size();
                 let bmp = self.rt.CreateBitmap(
                     D2D_SIZE_U {
-                        width: src.w,
-                        height: src.h,
+                        width: w,
+                        height: h,
                     },
-                    Some(src.bytes.as_ptr().cast()),
-                    src.w * 4,
+                    Some(src.bytes().as_ptr().cast()),
+                    w * 4,
                     &D2D1_BITMAP_PROPERTIES {
                         pixelFormat: D2D1_PIXEL_FORMAT {
                             format: DXGI_FORMAT_B8G8R8A8_UNORM,

@@ -3,6 +3,22 @@ use windows::{
     core::{Error, Result},
     Win32::{Foundation::*, Graphics::Gdi::*},
 };
+// Only called for validated Pixels dimensions (nonzero, at most 128 MiB).
+fn bitmap_info(w: u32, h: u32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// The monitor and all GDI resources are accessed only for an explicit capture request.
 pub unsafe fn freeze() -> Result<(RECT, RECT, Pixels)> {
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -28,7 +44,7 @@ pub unsafe fn freeze() -> Result<(RECT, RECT, Pixels)> {
         let mut bits = std::ptr::null_mut();
         let bmp = CreateDIBSection(
             Some(dc),
-            &Pixels::info(w, h),
+            &bitmap_info(w, h),
             DIB_RGB_COLORS,
             &mut bits,
             None,
@@ -56,6 +72,7 @@ pub unsafe fn freeze() -> Result<(RECT, RECT, Pixels)> {
                     h,
                     std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec(),
                 )
+                .map_err(Into::into)
             })
         };
         if !old.is_invalid() {
@@ -83,8 +100,22 @@ pub unsafe fn blit(dc: HDC, img: &Pixels, r: RECT) {
         w as i32,
         h as i32,
         Some(img.bytes().as_ptr().cast()),
-        &Pixels::info(w, h),
+        &bitmap_info(w, h),
         DIB_RGB_COLORS,
         SRCCOPY,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_requests_top_down_opaque_bgra() {
+        let header = bitmap_info(17, 31).bmiHeader;
+        assert_eq!(header.biSize, 40);
+        assert_eq!((header.biWidth, header.biHeight), (17, -31));
+        assert_eq!((header.biPlanes, header.biBitCount), (1, 32));
+        assert_eq!(header.biCompression, BI_RGB.0);
+    }
 }

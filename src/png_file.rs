@@ -79,6 +79,32 @@ mod tests {
         assert_eq!(buf, (1..=12).collect::<Vec<_>>());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+    #[cfg(windows)]
+    #[test]
+    fn locked_destination_survives_failed_replace_and_image_can_be_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.png");
+        std::fs::write(&path, b"original").unwrap();
+        let image = Pixels::new(1, 1, vec![4, 5, 6, 255]).unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(save(&path, &image).is_err());
+        drop(lock);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        save(&path, &image).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(File::open(path).unwrap()))
+            .read_info()
+            .unwrap();
+        let mut rgb = [0; 3];
+        reader.next_frame(&mut rgb).unwrap();
+        assert_eq!(rgb, [6, 5, 4]);
+    }
+
     #[test]
     fn failed_write_keeps_original_and_removes_partial_png() {
         let dir = tempfile::tempdir().unwrap();

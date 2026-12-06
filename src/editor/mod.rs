@@ -63,7 +63,8 @@ impl Editor {
         self.source.clone()
     }
     fn size(&self) -> (f32, f32) {
-        (self.source.w as f32, self.source.h as f32)
+        let (w, h) = self.source.size();
+        (w as f32, h as f32)
     }
     pub fn layout(&self, w: f32, h: f32) -> Layout {
         Layout::for_size(w, h, self.size())
@@ -84,10 +85,8 @@ impl Editor {
         if self.marks.is_empty() {
             return Ok(self.image());
         }
-        crate::gpu::offscreen(self.source.w, self.source.h, |p| {
-            self.content(p, true, false)
-        })
-        .map(Rc::new)
+        let (w, h) = self.source.size();
+        crate::gpu::offscreen(w, h, |p| self.content(p, true, false)).map(Rc::new)
     }
     fn content(&self, p: &mut Pen, marks: bool, draft: bool) -> Result<()> {
         p.bitmap(&self.source)?;
@@ -210,13 +209,21 @@ mod tests {
         assert!(ui.start(paper, xy(12., 60.)));
         ui.drag(paper, xy(70., 60.));
         ui.finish();
+        let committed = ui.flattened().unwrap();
+        // Export during a second (unfinished) drag, not just a blank document.
+        assert!(ui.start(paper, xy(8., 28.)));
+        assert!(ui.drag(paper, xy(67., 28.)));
+        assert_eq!(ui.flattened().unwrap().bytes(), committed.bytes());
+        ui.cancel();
+        ui.finish(); // a late button-up after capture was cancelled
         ui.activate(Action::Compare);
         let copy = ui.flattened().unwrap();
         assert_eq!(copy.size(), src.size());
-        assert_eq!(&copy.bytes[..4], &[255; 4]);
+        assert_eq!(copy.bytes(), committed.bytes());
+        assert_eq!(&copy.bytes()[..4], &[255; 4]);
         let i = (60 * 84 + 39) * 4;
-        assert_eq!(&copy.bytes[i..i + 4], &[0x39, 0x53, 0xe2, 255]);
-        assert_eq!(&src.bytes[i..i + 4], &[255; 4]);
+        assert_eq!(&copy.bytes()[i..i + 4], &[0x39, 0x53, 0xe2, 255]);
+        assert_eq!(&src.bytes()[i..i + 4], &[255; 4]);
         ui.activate(Action::Undo);
         assert_eq!(ui.flattened().unwrap().bytes(), src.bytes());
         unsafe {

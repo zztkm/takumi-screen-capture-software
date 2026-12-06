@@ -145,6 +145,12 @@ impl Shortcuts {
             return Ok(Self::default());
         }
         status.ok()?;
+        if size != size_of_val(&value) as u32 {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "キー設定のデータ長が正しくありません。",
+            ));
+        }
         Self::unpack(value)
     }
     pub fn save(self) -> Result<()> {
@@ -316,6 +322,20 @@ mod tests {
         };
         swapped.save_to(key)?;
         assert_eq!(Shortcuts::load_from(key)?, swapped);
+        // A truncated DWORD would decode as the valid pair F1/F8 if zero-padded.
+        let partial = [F1, 0, VK_F8.0 as u8];
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                STORE_VALUE,
+                REG_DWORD.0,
+                Some(partial.as_ptr().cast()),
+                partial.len() as u32,
+            )
+            .ok()?;
+        }
+        assert!(Shortcuts::load_from(key).is_err());
         s.save_to(key)?;
         assert_eq!(Shortcuts::load_from(key)?, s);
         Ok(())
@@ -324,6 +344,82 @@ mod tests {
     impl Drop for Lease<'_> {
         fn drop(&mut self) {
             assert!(self.1.borrow_mut().remove(&self.0));
+        }
+    }
+    fn chord_bytes() -> impl proptest::strategy::Strategy<Value = (u8, u8)> {
+        use proptest::prelude::*;
+        // Uniform DWORDs alone almost never contain even one valid chord.
+        (
+            prop_oneof![b'A'..=b'Z', b'0'..=b'9', F1..=F11, Just(PRINT), any::<u8>()],
+            prop_oneof![0..8u8, any::<u8>()],
+        )
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn v1_dword_matches_documented_chords(q in chord_bytes(), a in chord_bytes()) {
+            let allowed = |(key, mods): (u8, u8)| {
+                let text = key.is_ascii_uppercase() || key.is_ascii_digit();
+                let reserved = mods == CTRL && b"CSZ".contains(&key);
+                mods < 8 && !reserved && (
+                    (text && mods & (CTRL | ALT) != 0) || key == PRINT || (F1..=F11).contains(&key)
+                )
+            };
+            let raw = u32::from_le_bytes([q.0, q.1, a.0, a.1]);
+            let decoded = Shortcuts::unpack(raw);
+            assert_eq!(decoded.is_ok(), q != a && allowed(q) && allowed(a));
+            if let Ok(s) = decoded {
+                assert_eq!((s.quick.key, s.quick.modifiers), q);
+                assert_eq!((s.annotate.key, s.annotate.modifiers), a);
+                assert_eq!(s.packed(), raw);
+            }
+        }
+
+        #[test]
+        fn updates_match_transaction_model(
+            startup_blocked in 0..4u8,
+            ops in proptest::collection::vec((0..4usize, 0..4usize, 0..16u8, proptest::bool::ANY), 1..65),
+        ) {
+            let keys = [F1, F1 + 1, F1 + 2, F11].map(|key| Shortcut { key, modifiers: 0 });
+            let pair = |q: usize, a: usize| Shortcuts { quick: keys[q], annotate: keys[a] };
+            let held = RefCell::new(HashSet::new());
+            let acquire = |s: Shortcut, blocked: u8| {
+                let i = keys.iter().position(|k| *k == s).unwrap();
+                if blocked & (1 << i) != 0 {
+                    return Err(Error::from(E_FAIL));
+                }
+                assert!(held.borrow_mut().insert(s.id()), "must reuse an existing lease");
+                Ok(Lease(s.id(), &held))
+            };
+            let mut saved = pair(0, 1);
+            let mut live = Bindings::startup(saved, |s| acquire(s, startup_blocked));
+            let mut active = 3 & !startup_blocked;
+            for (q, a, blocked, writable) in ops {
+                let wanted = pair(q, a);
+                let mask = (1 << q) | (1 << a);
+                let can_stage = q != a && mask & !active & blocked == 0;
+                let mut attempted = false;
+                let res = live.apply(wanted, |s| acquire(s, blocked), |v| {
+                    attempted = true;
+                    assert_eq!(v, wanted);
+                    writable.then_some(()).ok_or_else(|| Error::from(E_FAIL))
+                });
+                assert_eq!(attempted, can_stage);
+                assert_eq!(res.is_ok(), can_stage && writable);
+                if can_stage && writable {
+                    saved = wanted;
+                    active = mask;
+                }
+                assert_eq!(live.current, saved);
+                for (i, &s) in keys.iter().enumerate() {
+                    let leased = active & (1 << i) != 0;
+                    assert_eq!(held.borrow().contains(&s.id()), leased);
+                    let mode = if s == saved.quick { Mode::QuickCopy } else { Mode::Annotate };
+                    assert_eq!(live.mode(s.id().into()), leased.then_some(mode));
+                }
+            }
+            drop(live);
+            assert!(held.into_inner().is_empty());
         }
     }
     #[test]

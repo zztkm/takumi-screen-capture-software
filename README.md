@@ -55,3 +55,5 @@ cargo test --locked
 ```
 
 テストは合成画像・一時ディレクトリ・テスト専用のレジストリキーを使います。利用者のショートカット設定やシステムクリップボードは変更せず、デスクトップも撮影しません。実機での受け入れ確認は [チェックリスト](docs/acceptance.md) を参照してください。
+
+画像コアだけなら Linux/WSL でも `cargo test --lib --locked` で検証できます。検出した不具合、Mutation Testing の比較、Kani・Miri の適用範囲と再現手順は [検証レポート](docs/verification.md) にまとめています。

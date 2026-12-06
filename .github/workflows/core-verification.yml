@@ -1,0 +1,16 @@
+name: Verify image contracts
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install --locked --version 0.68.0 kani-verifier
+      - run: cargo kani setup
+      - run: bash scripts/verify-core.sh kani
+      - run: bash scripts/verify-core.sh negative
+      - run: rustup toolchain install nightly-2026-11-21 --profile minimal --component miri --component rust-src
+      - run: bash scripts/verify-core.sh miri

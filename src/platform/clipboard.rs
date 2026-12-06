@@ -65,11 +65,13 @@ mod tests {
             let data = prepare_dib(&src).unwrap();
             let h = data.0.unwrap();
             assert_eq!(GlobalFlags(h) & 0xff, 0); // the clipboard must not receive a locked HGLOBAL
+            let expected = src.dib();
+            assert!(GlobalSize(h) >= expected.len());
             let p = GlobalLock(h);
             assert!(!p.is_null());
             assert_eq!(
-                std::slice::from_raw_parts(p.cast::<u8>(), src.dib().len()),
-                src.dib()
+                std::slice::from_raw_parts(p.cast::<u8>(), expected.len()),
+                expected
             );
             let _ = GlobalUnlock(h);
         }
