@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 32 32" role="img" aria-labelledby="title">
-  <title id="title">Capture Studio — フレームと矢印</title>
-  <path d="M11 4H7a3 3 0 0 0-3 3v18a3 3 0 0 0 3 3h18a3 3 0 0 0 3-3v-5M21 4h4a3 3 0 0 1 3 3v4" fill="none" stroke="#3086e3" stroke-width="3.6" stroke-linecap="round"/>
-  <path d="m9.5 22.5 11-11m-7.8 0h7.8v7.8" fill="none" stroke="#ed693b" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
-</svg>
