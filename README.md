@@ -6,20 +6,13 @@
 
 ## Windows へのインストール
 
-Windows 10/11（x64）で `TSCS-Setup-x64.exe` を実行すると、管理者権限なしでインストールできます。スタートメニューから **TSCS** を起動し、削除するには Windows の「インストールされているアプリ」（Windows 10 では「アプリと機能」）を使います。更新・削除の前に、通知領域の TSCS アイコン → **終了** を選んでください。
+[GitHub Releases](https://github.com/zztkm/takumi-screen-capture-software/releases) から `TSCS-Setup-x64.exe` をダウンロードし、Windows 10/11（x64）で実行してください。管理者権限は不要です。スタートメニューから **TSCS** を起動し、削除するには Windows の「インストールされているアプリ」（Windows 10 では「アプリと機能」）を使います。更新・削除の前に、通知領域の TSCS アイコン → **終了** を選んでください。
 
-インストーラーをソースから作る手順は [配布ガイド](docs/distribution.md) を参照してください。WinGet のパッケージ ID は `zztkm.TakumiScreenCaptureSoftware` を予定しています（未登録）。バージョンは CalVer を使い、`-dev` または `-dev.N` が付くものは開発版です。
+バージョンに `-dev` または `-dev.N` が付くものは開発版です。WinGet のパッケージ ID は `zztkm.TakumiScreenCaptureSoftware` を予定しています（未登録）。
 
-## ソースから起動
+## 使い方
 
-ビルドには Windows 10/11、Rust stable（MSVC）、Visual Studio C++ Build Tools と Windows SDK が必要です。リポジトリ直下で:
-
-```powershell
-cargo build --release --locked
-.\target\release\tscs.exe
-```
-
-EXE のダブルクリックでも起動します。引数は不要です。エディターは開かず、通知領域のアイコンで待機します。撮影にはホットキーまたはアイコンのメニューを使います。
+起動するとエディターは開かず、通知領域のアイコンで待機します。撮影にはホットキーまたはアイコンのメニューを使います。
 
 | 操作（キーは既定値） | 結果 |
 |---|---|
@@ -46,20 +39,4 @@ A～Z・0～9 には Ctrl または Alt が必要です。F1～F11 と PrintScre
 
 ## 開発
 
-| 場所 | 内容 |
-|---|---|
-| `src/main.rs`, `src/session.rs`, `src/session/` | 常駐・単一起動、ホットキー、範囲選択、非アクティブプレビュー、ウィンドウのライフサイクル |
-| `src/platform/` | GDI による画面取得、CF_DIB クリップボード、Windows の保存ダイアログ |
-| `src/editor/`, `src/gpu.rs` | 元画像座標の注釈モデル、Direct2D / DirectWrite の操作画面と原寸の合成。ウィンドウ描画は D3D11（必要なら WARP） |
-| `src/pixels.rs`, `src/png_file.rs` | BGRA 画像の切り出しと PNG 書き出し |
-| `assets/` | アプリアイコン。ICO は同梱済み。原画を変更したときだけ `uv run assets/make-icon.py` で再生成 |
-
-```powershell
-cargo fmt --all --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
-```
-
-テストは合成画像・一時ディレクトリ・テスト専用のレジストリキーを使います。利用者のショートカット設定やシステムクリップボードは変更せず、デスクトップも撮影しません。実機での受け入れ確認は [チェックリスト](docs/acceptance.md) を参照してください。
-
-範囲選択と画像コアは Linux/WSL でも `cargo test --lib --locked` で検証できます。検出した不具合、Mutation Testing の比較、Kani・Miri の適用範囲と再現手順は [検証レポート](docs/verification.md) にまとめています。
+ソースからのビルド・起動とテストは [開発ガイド](docs/development.md) を、インストーラーの作成とリリース手順は [配布ガイド](docs/distribution.md) を参照してください。
