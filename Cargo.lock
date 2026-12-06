@@ -21,18 +21,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "capture-studio"
-version = "0.1.0"
-dependencies = [
- "png",
- "proptest",
- "tempfile",
- "windows",
- "windows-numerics",
- "winresource",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -311,6 +299,18 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "tscs"
+version = "2026.12.0-dev"
+dependencies = [
+ "png",
+ "proptest",
+ "tempfile",
+ "windows",
+ "windows-numerics",
+ "winresource",
 ]
 
 [[package]]

@@ -8,11 +8,11 @@ use crate::{
     platform::{capture, clipboard, save_dialog},
     png_file, redraw, set_capture, state,
 };
-use capture_studio::drag::Drag;
 use hotkeys::{Bindings, Registration, Shortcuts};
 use overlays::{hide_peek, overlay_proc, peek_proc, show_peek};
 use selection::{Mode, Selection};
 use std::{cell::RefCell, mem::size_of, rc::Rc};
+use tscs::drag::Drag;
 use windows::{
     core::{w, Error, Result, HSTRING},
     Win32::{
@@ -66,7 +66,7 @@ unsafe fn tip(h: HWND, msg: &str) {
     let mut i = icon(h);
     i.uFlags = NIF_INFO;
     i.dwInfoFlags = NIIF_INFO;
-    put("Capture Studio", &mut i.szInfoTitle);
+    put("TSCS", &mut i.szInfoTitle);
     put(msg, &mut i.szInfo);
     let _ = Shell_NotifyIconW(NIM_MODIFY, &i);
 }
@@ -74,7 +74,7 @@ unsafe fn error(h: HWND, e: Error) {
     let _ = MessageBoxW(
         Some(h),
         &HSTRING::from(e.to_string()),
-        w!("Capture Studio"),
+        w!("TSCS"),
         MB_ICONERROR,
     );
 }
@@ -83,7 +83,7 @@ unsafe fn add_icon(main: HWND, app_icon: HICON) -> Result<()> {
     i.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     i.uCallbackMessage = TRAY;
     i.hIcon = app_icon;
-    put("Capture Studio  ·  範囲撮影 / 注釈", &mut i.szTip);
+    put("TSCS  ·  範囲撮影 / 注釈", &mut i.szTip);
     if Shell_NotifyIconW(NIM_ADD, &i).as_bool() {
         Ok(())
     } else {
@@ -119,7 +119,7 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
         windows.push(CreateWindowExW(
             ex,
             class,
-            w!("Capture Studio"),
+            w!("TSCS"),
             WS_POPUP,
             0,
             0,
@@ -176,7 +176,7 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
         let _ = MessageBoxW(
             None,
             &HSTRING::from(warnings.join("\n")),
-            w!("Capture Studio"),
+            w!("TSCS"),
             MB_ICONWARNING,
         );
     }

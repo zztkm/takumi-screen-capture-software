@@ -173,6 +173,7 @@ impl Shortcuts {
         }
     }
 }
+// Keep the original key so renaming the app does not reset users' shortcuts.
 const STORE_KEY: PCWSTR = w!("Software\\Capture Studio");
 const STORE_VALUE: PCWSTR = w!("CaptureShortcutsV1");
 

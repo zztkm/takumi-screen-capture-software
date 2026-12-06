@@ -2,7 +2,6 @@
 mod editor;
 mod gpu;
 mod icon;
-use capture_studio::pixels;
 mod platform;
 mod png_file;
 mod session;
@@ -10,6 +9,7 @@ use editor::{Action, Editor, Layout, Tool};
 use gpu::{Gpu, Point};
 use std::rc::Rc;
 use std::{cell::RefCell, mem::size_of};
+use tscs::pixels;
 use windows::{
     core::{w, Error, Result, HSTRING},
     Win32::{
@@ -110,7 +110,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let _ = MessageBoxW(
                     None,
                     &HSTRING::from(format!("描画できませんでした: {err}")),
-                    w!("Capture Studio"),
+                    w!("TSCS"),
                     MB_ICONERROR,
                 );
                 // Keep the document; the tray can reopen it or save it without a GPU preview.
@@ -278,7 +278,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     }
 }
 unsafe fn run() -> Result<i32> {
-    // A second launch must not install duplicate hooks, tray icons, or hotkeys.
+    // Keep the old mutex and editor class names so either build can detect an existing instance.
     let mutex = windows::Win32::System::Threading::CreateMutexW(
         None,
         false,
@@ -313,7 +313,7 @@ unsafe fn run() -> Result<i32> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         class,
-        w!("Capture Studio  —  注釈エディター"),
+        w!("TSCS  —  注釈エディター"),
         WS_OVERLAPPEDWINDOW,
         (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
         (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
@@ -353,7 +353,7 @@ fn main() {
                 let _ = MessageBoxW(
                     None,
                     &HSTRING::from(format!("起動できませんでした: {e}")),
-                    w!("Capture Studio"),
+                    w!("TSCS"),
                     MB_ICONERROR,
                 );
                 std::process::exit(1)

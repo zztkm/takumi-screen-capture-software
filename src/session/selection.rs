@@ -1,5 +1,5 @@
 //! Active selection holds only geometry; pixels are read after a valid release.
-use capture_studio::drag::Drag;
+use tscs::drag::Drag;
 use windows::Win32::Foundation::RECT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

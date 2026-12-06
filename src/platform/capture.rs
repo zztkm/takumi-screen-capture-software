@@ -1,5 +1,5 @@
 use crate::pixels::Pixels;
-use capture_studio::drag::CaptureRegion;
+use tscs::drag::CaptureRegion;
 use windows::{
     core::{Error, Result},
     Win32::{Foundation::*, Graphics::Gdi::*},

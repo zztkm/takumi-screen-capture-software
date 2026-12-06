@@ -1,6 +1,6 @@
 [package]
-name = "capture-studio"
-version = "0.1.0"
+name = "tscs"
+version = "2026.12.0-dev"
 edition = "2021"
 description = "Windows-native region capture and annotation"
 publish = false
