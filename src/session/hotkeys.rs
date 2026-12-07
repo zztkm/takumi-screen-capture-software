@@ -1,4 +1,4 @@
-use super::selection::Mode;
+use super::{selection::Mode, SETTINGS_KEY};
 use std::fmt;
 use windows::{
     core::{w, Error, Result, PCWSTR},
@@ -125,7 +125,7 @@ impl Shortcuts {
         Ok(pair)
     }
     pub fn load() -> Result<Self> {
-        Self::load_from(STORE_KEY)
+        Self::load_from(SETTINGS_KEY)
     }
     fn load_from(subkey: PCWSTR) -> Result<Self> {
         let mut value = 0u32;
@@ -154,7 +154,7 @@ impl Shortcuts {
         Self::unpack(value)
     }
     pub fn save(self) -> Result<()> {
-        self.save_to(STORE_KEY)
+        self.save_to(SETTINGS_KEY)
     }
     fn save_to(self, subkey: PCWSTR) -> Result<()> {
         let value = self.packed();
@@ -173,8 +173,6 @@ impl Shortcuts {
         }
     }
 }
-// Keep the original key so renaming the app does not reset users' shortcuts.
-const STORE_KEY: PCWSTR = w!("Software\\Capture Studio");
 const STORE_VALUE: PCWSTR = w!("CaptureShortcutsV1");
 
 pub(super) struct Registration {

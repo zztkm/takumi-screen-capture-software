@@ -1,6 +1,7 @@
 //! Tray, selection and preview window lifecycle. Only an explicit command can start a capture.
 mod hotkeys;
 mod overlays;
+mod save_folder;
 mod selection;
 mod shortcut_dialog;
 use crate::{
@@ -11,10 +12,10 @@ use crate::{
 use hotkeys::{Bindings, Registration, Shortcuts};
 use overlays::{hide_peek, overlay_proc, peek_proc, show_peek};
 use selection::{Mode, Selection};
-use std::{cell::RefCell, mem::size_of, rc::Rc};
+use std::{cell::RefCell, mem::size_of, path::PathBuf, rc::Rc};
 use tscs::drag::Drag;
 use windows::{
-    core::{w, Error, Result, HSTRING},
+    core::{w, Error, Result, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
         Graphics::Dwm::DwmFlush,
@@ -30,6 +31,11 @@ const RECENT: usize = 3;
 const QUIT: usize = 4;
 const SAVE_RECENT: usize = 5;
 const SETTINGS: usize = 6;
+const SET_SAVE_FOLDER: usize = 7;
+const RESET_SAVE_FOLDER: usize = 8;
+// Keep the original registry key so renaming the app does not reset settings.
+const SETTINGS_KEY: PCWSTR = w!("Software\\Capture Studio");
+
 struct Live {
     main: HWND,
     overlay: HWND,
@@ -41,6 +47,7 @@ struct Live {
     saving: bool,
     configuring: bool,
     bindings: Bindings<Registration>,
+    save_folder: Option<PathBuf>,
 }
 thread_local! {static LIVE:RefCell<Option<Live>>=const{RefCell::new(None)};}
 fn with<T>(f: impl FnOnce(&mut Live) -> T) -> Option<T> {
@@ -148,6 +155,16 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             warnings.push(format!("{s} を登録できません。"));
         }
     }
+    if !warnings.is_empty() {
+        warnings.push("通知領域から撮影するか、「ショートカット設定」で変更してください。".into());
+    }
+    let save_folder = save_folder::load().unwrap_or_else(|e| {
+        warnings.push(format!(
+            "PNG 保存の初期フォルダーを読み込めないため、Windows の既定の場所を使います。\n{}",
+            e.message()
+        ));
+        None
+    });
     let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
     LIVE.with(|s| {
         *s.borrow_mut() = Some(Live {
@@ -161,6 +178,7 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             saving: false,
             configuring: false,
             bindings,
+            save_folder,
         })
     });
     if warnings.is_empty() {
@@ -172,7 +190,6 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             ),
         );
     } else {
-        warnings.push("通知領域から撮影するか、「ショートカット設定」で変更してください。".into());
         let _ = MessageBoxW(
             None,
             &HSTRING::from(warnings.join("\n")),
@@ -328,11 +345,18 @@ pub unsafe fn copy_editor(h: HWND) {
     }
 }
 pub unsafe fn save_editor(h: HWND) {
-    if with(|s| std::mem::replace(&mut s.saving, true)) != Some(false) {
+    let Some(initial) = with(|s| {
+        if s.saving || s.configuring {
+            return None;
+        }
+        s.saving = true;
+        Some(s.save_folder.clone())
+    })
+    .flatten() else {
         return;
-    }
+    };
     let owner = IsWindowVisible(h).as_bool().then_some(h);
-    let result = save_dialog::choose_png(owner).and_then(|path| {
+    let result = save_dialog::choose_png(owner, initial.as_deref()).and_then(|path| {
         save_selected(path, || {
             state(|s| s.ui.flattened())
                 .ok_or_else(|| Error::new(E_FAIL, "保存する画像がありません"))?
@@ -362,6 +386,26 @@ fn save_selected(
     })?;
     Ok(true)
 }
+fn set_save_folder(folder: Option<PathBuf>) -> Result<()> {
+    save_folder::save(folder.as_deref()).map_err(|e| {
+        Error::new(
+            e.code(),
+            format!("PNG 保存の初期フォルダー設定を変更できませんでした。\n{e}"),
+        )
+    })?;
+    with(|s| s.save_folder = folder);
+    Ok(())
+}
+
+unsafe fn configure_save_folder(h: HWND) -> Result<()> {
+    let initial = with(|s| s.save_folder.clone()).flatten();
+    if let Some(folder) = save_dialog::choose_folder(h, initial.as_deref())? {
+        set_save_folder(Some(folder))?;
+        tip(h, "PNG 保存の初期フォルダーを設定しました。");
+    }
+    Ok(())
+}
+
 unsafe fn menu(h: HWND) -> Result<()> {
     let Some((quick, annotate)) = with(|s| {
         if s.saving || s.configuring || s.selection.is_some() {
@@ -412,6 +456,18 @@ unsafe fn menu(h: HWND) -> Result<()> {
         )?;
         AppendMenuW(m, MF_SEPARATOR, 0, None)?;
         AppendMenuW(m, MF_STRING, SETTINGS, w!("ショートカット設定…"))?;
+        AppendMenuW(
+            m,
+            MF_STRING,
+            SET_SAVE_FOLDER,
+            w!("PNG 保存の初期フォルダーを設定…"),
+        )?;
+        AppendMenuW(
+            m,
+            MF_STRING,
+            RESET_SAVE_FOLDER,
+            w!("PNG 保存の初期フォルダーを解除"),
+        )?;
         AppendMenuW(m, MF_STRING, QUIT, w!("終了"))?;
         let mut p = POINT::default();
         GetCursorPos(&mut p)?;
@@ -431,16 +487,24 @@ unsafe fn menu(h: HWND) -> Result<()> {
                 }
             }
             SAVE_RECENT if has => save_editor(h),
-            SETTINGS => {
+            SETTINGS | SET_SAVE_FOLDER => {
                 if let Some(peek) = with(|s| {
                     s.configuring = true;
                     s.peek
                 }) {
                     hide_peek(peek);
-                    let result = shortcut_dialog::show(h);
+                    let result = if choice == SETTINGS {
+                        shortcut_dialog::show(h)
+                    } else {
+                        configure_save_folder(h)
+                    };
                     with(|s| s.configuring = false);
                     result?;
                 }
+            }
+            RESET_SAVE_FOLDER => {
+                set_save_folder(None)?;
+                tip(h, "PNG 保存の初期フォルダーを Windows に任せます。");
             }
             QUIT => {
                 let _ = DestroyWindow(h);
