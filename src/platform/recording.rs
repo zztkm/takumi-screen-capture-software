@@ -1,12 +1,15 @@
-//! Video-only, single-monitor recording. The worker owns the capture device and sink.
+//! Video-only window or monitor recording. The worker owns the capture device and sink.
 mod clip;
 mod encoder;
 mod nv12;
 
 pub use self::clip::Clip;
 use self::encoder::Encoder;
+use super::capture::{
+    graphics::{Apartment, Capture, FIRST_FRAME_TIMEOUT},
+    Target, DISPLAY_CHANGED,
+};
 use std::{
-    ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -15,35 +18,13 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tscs::drag::CaptureRegion;
 use windows::{
-    core::{factory, Error, Interface, Result},
-    Foundation::TypedEventHandler,
-    Graphics::{
-        Capture::*,
-        DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
-        SizeInt32,
-    },
-    Win32::{
-        Foundation::*,
-        Graphics::{
-            Direct3D::*,
-            Direct3D11::*,
-            Dxgi::{Common::*, IDXGIDevice},
-            Gdi::*,
-        },
-        System::WinRT::{
-            Direct3D11::*, Graphics::Capture::*, RoInitialize, RoUninitialize,
-            RO_INIT_MULTITHREADED,
-        },
-    },
+    core::{Error, Result},
+    Win32::Foundation::*,
 };
 
 const FPS: u32 = 30;
 const TICKS_PER_SECOND: u64 = 10_000_000;
-const FRAME_BUFFERS: i32 = 3;
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-const DISPLAY_CHANGED: &str = "録画対象のモニターが変更または切断されました";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct VideoSize {
@@ -94,35 +75,6 @@ impl VideoSize {
     }
 }
 
-fn mapped_frame_len(width: usize, height: usize, stride: usize) -> Option<usize> {
-    let row_bytes = width.checked_mul(4)?;
-    if row_bytes > stride {
-        return None;
-    }
-    height
-        .checked_sub(1)?
-        .checked_mul(stride)?
-        .checked_add(row_bytes)
-        .filter(|&len| len <= isize::MAX as usize)
-}
-
-struct Apartment;
-impl Apartment {
-    fn new() -> Result<Self> {
-        unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED)?;
-        }
-        Ok(Self)
-    }
-}
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe {
-            RoUninitialize();
-        }
-    }
-}
-
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Phase {
     Starting,
@@ -164,23 +116,13 @@ pub struct Job {
     running: Arc<AtomicBool>,
 }
 impl Job {
-    pub fn start(monitor: RECT, region: CaptureRegion) -> Result<Self> {
-        let r = region.into_region();
-        let size = VideoSize::new(r.w, r.h)?;
-        let crop = D3D11_BOX {
-            left: r.x,
-            top: r.y,
-            front: 0,
-            right: r.x + r.w,
-            bottom: r.y + r.h,
-            back: 1,
-        };
+    pub fn start(target: Target) -> Result<Self> {
         let (stop, stop_rx) = mpsc::channel();
         let running = Arc::new(AtomicBool::new(false));
         let ready = running.clone();
         let task = thread::Builder::new()
             .name("tscs-recording".into())
-            .spawn(move || record(monitor, crop, size, &stop_rx, &ready))
+            .spawn(move || record(target, &stop_rx, &ready))
             .map_err(|e| Error::new(E_FAIL, format!("録画を開始できません: {e}")))?;
         Ok(Self {
             task,
@@ -222,196 +164,19 @@ impl Job {
 
     /// Only joined after `is_finished`; never waits for encoding on the UI thread.
     pub fn result(self) -> Result<Outcome> {
-        self.task
+        let outcome = self
+            .task
             .join()
-            .unwrap_or_else(|_| Err(Error::new(E_FAIL, "録画が予期せず中断されました")))
-    }
-}
-
-struct Capture {
-    item: GraphicsCaptureItem,
-    pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
-    closed: Arc<AtomicBool>,
-    token: i64,
-    context: ID3D11DeviceContext,
-    staging: ID3D11Texture2D,
-    size: SizeInt32,
-    crop: D3D11_BOX,
-}
-impl Capture {
-    fn new(monitor: RECT, crop: D3D11_BOX) -> Result<Self> {
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-            return Err(Error::new(
-                E_FAIL,
-                "この環境では Windows Graphics Capture を利用できません",
-            ));
-        }
-        unsafe {
-            let handle = MonitorFromRect(&monitor, MONITOR_DEFAULTTONULL);
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if handle.is_invalid()
-                || !GetMonitorInfoW(handle, &mut info).as_bool()
-                || info.rcMonitor != monitor
-            {
-                return Err(Error::new(E_FAIL, DISPLAY_CHANGED));
+            .unwrap_or_else(|_| Err(Error::new(E_FAIL, "録画が予期せず中断されました")))?;
+        // A window can close or resize while the discard confirmation is open.
+        // Honor the user's choice even if the worker already finalized the clip.
+        if matches!(self.control, Control::Discarding) {
+            if let Outcome::Ready(clip) = outcome {
+                clip.discard()?;
             }
-            let item: GraphicsCaptureItem =
-                factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?
-                    .CreateForMonitor(handle)?;
-            let size = item.Size()?;
-            if size.Width != monitor.right - monitor.left
-                || size.Height != monitor.bottom - monitor.top
-            {
-                return Err(Error::new(E_FAIL, DISPLAY_CHANGED));
-            }
-            let mut device = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )?;
-            let device = device.ok_or_else(|| Error::from_hresult(E_POINTER))?;
-            let context = device.GetImmediateContext()?;
-            // The free-threaded frame pool can use the device from an internal worker as well.
-            let multithread = context
-                .cast::<ID3D11Multithread>()
-                .or_else(|_| device.cast())?;
-            let _ = multithread.SetMultithreadProtected(true);
-            let dxgi = device.cast::<IDXGIDevice>()?;
-            let winrt_device: IDirect3DDevice =
-                CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            let mut staging = None;
-            device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: crop.right - crop.left,
-                    Height: crop.bottom - crop.top,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut staging),
-            )?;
-            let staging = staging.ok_or_else(|| Error::from_hresult(E_POINTER))?;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                FRAME_BUFFERS,
-                size,
-            )?;
-            let session = pool.CreateCaptureSession(&item)?;
-            let closed = Arc::new(AtomicBool::new(false));
-            let flag = closed.clone();
-            let token = item.Closed(&TypedEventHandler::new(move |_, _| {
-                flag.store(true, Ordering::Release);
-                Ok(())
-            }))?;
-            Ok(Self {
-                item,
-                pool,
-                session,
-                closed,
-                token,
-                context,
-                staging,
-                size,
-                crop,
-            })
+            return Ok(Outcome::Discarded);
         }
-    }
-
-    fn latest(&self) -> Result<Option<Direct3D11CaptureFrame>> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::new(E_FAIL, DISPLAY_CHANGED));
-        }
-        let mut newest = None;
-        // The projection rejects a null interface. Here S_OK + null means no new frame.
-        // Drain at most the fixed pool depth; a producer cannot starve the stop check.
-        for _ in 0..FRAME_BUFFERS {
-            let mut raw = ptr::null_mut();
-            unsafe {
-                (Interface::vtable(&self.pool).TryGetNextFrame)(self.pool.as_raw(), &mut raw)
-                    .ok()?;
-                if raw.is_null() {
-                    break;
-                }
-                let frame = Direct3D11CaptureFrame::from_raw(raw);
-                if let Some(old) = newest.replace(frame) {
-                    let _ = Direct3D11CaptureFrame::Close(&old);
-                }
-            }
-        }
-        Ok(newest)
-    }
-
-    fn read(
-        &self,
-        frame: &Direct3D11CaptureFrame,
-        size: VideoSize,
-        output: &mut [u8],
-    ) -> Result<()> {
-        let sz = frame.ContentSize()?;
-        if sz.Width != self.size.Width || sz.Height != self.size.Height {
-            return Err(Error::new(E_FAIL, DISPLAY_CHANGED));
-        }
-        let surface = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?;
-        unsafe {
-            let src: ID3D11Texture2D = surface.GetInterface()?;
-            // Only the selected region is read back to CPU memory. Any NV12 padding is synthetic black.
-            self.context.CopySubresourceRegion(
-                &self.staging,
-                0,
-                0,
-                0,
-                0,
-                &src,
-                0,
-                Some(&self.crop),
-            );
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-            let (w, h) = (
-                (self.crop.right - self.crop.left) as usize,
-                (self.crop.bottom - self.crop.top) as usize,
-            );
-            let stride = map.RowPitch as usize;
-            let len = mapped_frame_len(w, h, stride).filter(|_| !map.pData.is_null());
-            let result = if let Some(len) = len {
-                // For a mapped 2D resource, RowPitch is the distance between rows. Don't read trailing padding.
-                let bytes = std::slice::from_raw_parts(map.pData.cast::<u8>(), len);
-                nv12::convert(bytes, stride, w, h, size, output);
-                Ok(())
-            } else {
-                Err(Error::new(E_FAIL, "録画フレームの読み取りに失敗しました"))
-            };
-            self.context.Unmap(&self.staging, 0);
-            result
-        }
-    }
-}
-impl Drop for Capture {
-    fn drop(&mut self) {
-        let _ = self.item.RemoveClosed(self.token);
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        Ok(outcome)
     }
 }
 
@@ -435,27 +200,19 @@ fn pending_stop(stop: &Receiver<StopRequest>) -> Option<StopRequest> {
     }
 }
 
-fn record(
-    monitor: RECT,
-    crop: D3D11_BOX,
-    size: VideoSize,
-    stop: &Receiver<StopRequest>,
-    running: &AtomicBool,
-) -> Result<Outcome> {
+fn record(target: Target, stop: &Receiver<StopRequest>, running: &AtomicBool) -> Result<Outcome> {
     if let Some(request) = pending_stop(stop) {
         return Ok(request.without_frames());
     }
     let _apartment = Apartment::new()?;
-    let capture = Capture::new(monitor, crop).map_err(|e| {
+    let capture = Capture::new(target).map_err(|e| {
         Error::new(
             e.code(),
-            format!(
-                "{} × {} px の画面取得を開始できません。\n{e}",
-                crop.right - crop.left,
-                crop.bottom - crop.top
-            ),
+            format!("録画対象の画面取得を開始できません。\n{e}"),
         )
     })?;
+    let (w, h) = capture.dimensions();
+    let size = VideoSize::new(w, h)?;
     let encoder = Encoder::open(&std::env::temp_dir(), size).map_err(|e| {
         Error::new(
             e.code(),
@@ -470,20 +227,35 @@ fn record(
         return Ok(request.without_frames());
     }
     let mut buffer = size.allocate_buffer()?;
-    capture.session.StartCapture()?;
+    capture.start(true)?;
     let first_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
     let mut pending: Option<(Instant, u64)> = None;
     let request = loop {
         if let Some(request) = pending_stop(stop) {
             break request;
         }
+        if capture.ended() {
+            match target {
+                Target::Window(_) => break StopRequest::Finish(Instant::now()),
+                Target::Screen(_) => return Err(Error::new(E_FAIL, DISPLAY_CHANGED)),
+            }
+        }
         let latest = capture.latest()?;
         let now = Instant::now();
+        if let Some(frame) = &latest {
+            if !capture.same_size(frame)? {
+                // MP4 dimensions cannot change mid-stream. Keep what was already recorded.
+                match target {
+                    Target::Window(_) => break StopRequest::Finish(now),
+                    Target::Screen(_) => return Err(Error::new(E_FAIL, DISPLAY_CHANGED)),
+                }
+            }
+        }
         let next_poll = if latest.is_none() && pending.is_none() {
             if now >= first_deadline {
                 return Err(Error::new(
                     E_FAIL,
-                    "モニターから最初の録画フレームを取得できませんでした",
+                    "撮影対象から最初の録画フレームを取得できませんでした",
                 ));
             }
             now + Duration::from_millis(10)
@@ -501,9 +273,10 @@ fn record(
                 (now, 0)
             };
             if let Some(frame) = latest {
-                let result = capture.read(&frame, size, &mut buffer);
-                let _ = frame.Close();
-                result?;
+                capture.read(&frame, |bytes, stride| {
+                    nv12::convert(bytes, stride, w as usize, h as usize, size, &mut buffer);
+                    Ok(())
+                })?;
             }
             // Static desktop: use the last NV12 frame, not a shortened MP4 timeline.
             pending = Some((origin, slot));
@@ -559,6 +332,25 @@ mod tests {
         job.stop();
         assert!(matches!(job.phase(), Phase::Discarding));
         assert!(matches!(job.result()?, Outcome::Discarded));
+        Ok(())
+    }
+
+    #[test]
+    fn discard_wins_if_the_window_already_stopped_and_finalized() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let clip = Clip::new(file);
+        let (send, _receive) = mpsc::channel();
+        let mut job = Job {
+            task: thread::spawn(move || Ok(Outcome::Ready(clip))),
+            control: Control::Active(send),
+            running: Arc::new(AtomicBool::new(true)),
+        };
+        job.discard();
+        assert!(matches!(job.result()?, Outcome::Discarded));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         Ok(())
     }
 
@@ -624,15 +416,6 @@ mod tests {
         assert!(VideoSize::new(u32::MAX, 1080).is_err());
         assert!(VideoSize::new(u32::MAX - 1, u32::MAX - 1).is_err());
         assert!(VideoSize::new(65_536, 65_536).is_err());
-    }
-
-    #[test]
-    fn mapped_frame_length_does_not_include_trailing_padding_or_overflow() {
-        assert_eq!(mapped_frame_len(4, 3, 32), Some(80));
-        assert_eq!(mapped_frame_len(4, 3, 15), None);
-        assert_eq!(mapped_frame_len(4, 0, 32), None);
-        assert_eq!(mapped_frame_len(usize::MAX, 1, usize::MAX), None);
-        assert_eq!(mapped_frame_len(4, 2, isize::MAX as usize), None);
     }
 
     #[test]

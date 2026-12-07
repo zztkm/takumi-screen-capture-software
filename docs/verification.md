@@ -2,11 +2,11 @@
 
 Takumi Screen Capture Software（TSCS）の検証記録。
 
-## 現行方式：マウスを離してから撮影
+## 矩形選択：マウスを離してから撮影
 
 選択中は半透明の枠を表示するだけで、画素は取得しない。有効な左ボタン解放を受けたら、選択画面を隠し、`DwmFlush` の成功後に選んだ矩形だけを `BitBlt` で取得する。
 
-[`src/drag.rs`](../src/drag.rs) は Win32 から独立した、実アプリと共通の選択状態を持つ。プレビューは `Region` のみを返す。`platform/capture.rs::grab` が受け取る `CaptureRegion` は、`Drag::end` に解放座標を渡し、始点と非空の矩形が揃った場合にだけ作られる。
+[`src/drag.rs`](../src/drag.rs) は Win32 から独立した、実アプリと共通の選択状態を持つ。プレビューは `Region` のみを返す。矩形選択からプラットフォーム層の `ScreenArea::rectangle` に渡す `CaptureRegion` は、`Drag::end` に解放座標を渡し、始点と非空の矩形が揃った場合にだけ作られる。
 
 Kani 0.68.0 / CBMC 6.11.0 で既存分を含む5ハーネスが成功した。撮影確定に関わる検証は次のとおり。
 

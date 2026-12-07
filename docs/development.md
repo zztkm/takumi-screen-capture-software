@@ -19,8 +19,9 @@ EXE は引数なしで起動できます。起動後は通知領域で待機し�
 |---|---|
 | `src/main.rs`, `src/session.rs`, `src/session/` | 常駐・単一起動、ホットキー、範囲選択、非アクティブプレビュー、ウィンドウのライフサイクル |
 | `src/session/update.rs`, `src/session/update/` | 更新チャネル設定、GitHub Releases の照会、CalVer による新版の選択 |
-| `src/platform/` | GDI による静止画取得、CF_DIB クリップボード、Windows の保存／フォルダー選択ダイアログ |
-| `src/session/recording.rs`, `src/platform/recording.rs`, `src/platform/recording/` | トレイの録画状態、Windows Graphics Capture、範囲切り出し、NV12 変換、Media Foundation による H.264 / MP4 出力 |
+| `src/session/targets.rs`, `src/platform/capture.rs`, `src/platform/capture/` | 撮影対象のトレイメニュー、ウィンドウ・モニターの列挙、GDI による矩形・全画面の静止画取得、ウィンドウの静止画と録画で共有する Windows Graphics Capture |
+| `src/platform/clipboard.rs`, `src/platform/save_dialog.rs` | CF_DIB クリップボード、Windows の保存／フォルダー選択ダイアログ |
+| `src/session/recording.rs`, `src/platform/recording.rs`, `src/platform/recording/` | トレイの録画状態、NV12 変換、Media Foundation による H.264 / MP4 出力 |
 | `src/editor/`, `src/gpu.rs` | 元画像座標の注釈モデル、Direct2D / DirectWrite の操作画面と原寸の合成。ウィンドウ描画は D3D11（必要なら WARP） |
 | `src/pixels.rs`, `src/png_file.rs` | BGRA 画像の切り出しと PNG 書き出し |
 | `assets/` | アプリアイコン。ICO は同梱済み。原画を変更したときだけ `uv run assets/make-icon.py` で再生成 |

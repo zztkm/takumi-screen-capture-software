@@ -8,10 +8,14 @@ mod recording;
 mod save_folder;
 mod selection;
 mod shortcut_dialog;
+mod targets;
 mod update;
 use crate::{
     pixels::Pixels,
-    platform::{capture, clipboard, save_dialog},
+    platform::{
+        capture::{self, ScreenArea, Target},
+        clipboard, save_dialog,
+    },
     png_file, redraw, set_capture, state,
 };
 use hotkeys::{Action as ShortcutAction, Bindings, Registration, Shortcuts};
@@ -19,6 +23,7 @@ use overlays::{hide_peek, overlay_proc, peek_proc, show_peek};
 use save_dialog::Format;
 use selection::{Intent, Mode, Selection};
 use std::{cell::RefCell, mem::size_of, path::PathBuf, rc::Rc, thread::JoinHandle};
+use targets::Kind;
 use tscs::drag::Drag;
 use update::Channel;
 use windows::{
@@ -33,8 +38,7 @@ const TRAY: u32 = WM_APP + 1;
 pub const ALREADY_RUNNING: u32 = WM_APP + 2;
 const RETRY_TRAY: usize = 7;
 const POLL_UPDATE: usize = 8;
-const QUICK: usize = 1;
-const EDIT: usize = 2;
+const POLL_WINDOW_SHOT: usize = 10;
 const RECENT: usize = 3;
 const QUIT: usize = 4;
 const SAVE_RECENT: usize = 5;
@@ -44,11 +48,17 @@ const RESET_SAVE_FOLDER: usize = 8;
 const CHECK_UPDATE: usize = 9;
 const CHANNEL_STABLE: usize = 10;
 const CHANNEL_DEVELOPMENT: usize = 11;
-const RECORD: usize = 12;
 const SET_MP4_FOLDER: usize = 13;
 const RESET_MP4_FOLDER: usize = 14;
 // Keep the original registry key so renaming the app does not reset settings.
 const SETTINGS_KEY: PCWSTR = w!("Software\\Capture Studio");
+
+struct WindowShot {
+    task: JoinHandle<Result<Pixels>>,
+    mode: Mode,
+    previous: HWND,
+    work: RECT,
+}
 
 struct Live {
     main: HWND,
@@ -56,6 +66,7 @@ struct Live {
     peek: HWND,
     previous: HWND,
     selection: Option<Selection>,
+    window_shot: Option<WindowShot>,
     app_icon: HICON,
     taskbar_created: u32,
     saving: bool,
@@ -77,6 +88,7 @@ impl Live {
     }
     fn capture_busy(&self) -> bool {
         self.selection.is_some()
+            || self.window_shot.is_some()
             || self.saving
             || self.configuring
             || self.menu_open
@@ -125,7 +137,7 @@ unsafe fn add_icon(main: HWND, app_icon: HICON) -> Result<()> {
     i.uCallbackMessage = TRAY;
     i.hIcon = app_icon;
     put(
-        with(|s| s.recording.tooltip()).unwrap_or("TSCS  ·  範囲撮影 / 注釈"),
+        with(|s| s.recording.tooltip()).unwrap_or("TSCS  ·  画面撮影 / 録画"),
         &mut i.szTip,
     );
     if Shell_NotifyIconW(NIM_ADD, &i).as_bool() {
@@ -222,6 +234,7 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             peek: windows[1],
             previous: HWND::default(),
             selection: None,
+            window_shot: None,
             app_icon,
             taskbar_created,
             saving: false,
@@ -261,7 +274,7 @@ unsafe fn restore(previous: HWND) {
         let _ = SetForegroundWindow(previous);
     }
 }
-unsafe fn start(intent: Intent, previous: HWND) -> Result<()> {
+unsafe fn start(intent: Intent, kind: Kind, previous: HWND) -> Result<()> {
     let Some((main, overlay, peek, busy)) = with(|s| (s.main, s.overlay, s.peek, s.capture_busy()))
     else {
         return Ok(());
@@ -276,15 +289,29 @@ unsafe fn start(intent: Intent, previous: HWND) -> Result<()> {
         );
         return Ok(());
     }
+    if kind != Kind::Rectangle {
+        let target = match kind {
+            Kind::Window => targets::pick_window(main),
+            Kind::Fullscreen => targets::pick_monitor(main),
+            Kind::Rectangle => unreachable!(),
+        };
+        restore(previous);
+        let Some((target, work)) = target? else {
+            return Ok(());
+        };
+        hide_peek(peek);
+        DwmFlush()?;
+        return capture_target(intent, target, work, previous, main, peek);
+    }
     let (r, work) = capture::monitor_at_cursor()?;
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (w, h) = capture::dimensions(r)?;
     hide_peek(peek);
     with(|s| {
         s.previous = previous;
         s.selection = Some(Selection {
             monitor: r,
             work,
-            drag: Drag::new(w as u32, h as u32),
+            drag: Drag::new(w, h),
             intent,
         })
     });
@@ -293,8 +320,8 @@ unsafe fn start(intent: Intent, previous: HWND) -> Result<()> {
         Some(HWND_TOPMOST),
         r.left,
         r.top,
-        w,
-        h,
+        w as i32,
+        h as i32,
         SWP_SHOWWINDOW,
     ) {
         with(|s| s.selection = None);
@@ -355,28 +382,111 @@ unsafe fn end_selection(release: Option<(i32, i32)>, restore_on_cancel: bool) ->
             return Err(e);
         }
     };
-    let mode = match s.intent {
-        Intent::Record => {
-            restore(prev);
-            return recording::begin(main, s.monitor, committed);
+    capture_target(
+        s.intent,
+        Target::Screen(ScreenArea::rectangle(s.monitor, committed)),
+        s.work,
+        prev,
+        main,
+        peek,
+    )
+}
+
+unsafe fn capture_target(
+    intent: Intent,
+    target: Target,
+    work: RECT,
+    previous: HWND,
+    main: HWND,
+    peek: HWND,
+) -> Result<()> {
+    match (intent, target) {
+        (Intent::Record, _) => {
+            restore(previous);
+            recording::begin(main, target)
         }
-        Intent::Still(mode) => mode,
+        (Intent::Still(mode), Target::Screen(area)) => {
+            finish_still(main, peek, previous, work, mode, capture::grab(area))
+        }
+        (Intent::Still(mode), Target::Window(window)) => {
+            if SetTimer(Some(main), POLL_WINDOW_SHOT, 50, None) == 0 {
+                return Err(Error::from_thread());
+            }
+            let task = std::thread::Builder::new()
+                .name("tscs-window-shot".into())
+                .spawn(move || capture::grab_window(window));
+            match task {
+                Ok(task) => {
+                    with(|s| {
+                        s.window_shot = Some(WindowShot {
+                            task,
+                            mode,
+                            previous,
+                            work,
+                        })
+                    });
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = KillTimer(Some(main), POLL_WINDOW_SHOT);
+                    Err(Error::new(
+                        E_FAIL,
+                        format!("ウィンドウを撮影できませんでした。\n{e}"),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+unsafe fn poll_window_shot(main: HWND) {
+    let Some((shot, peek)) = with(|s| {
+        if !s
+            .window_shot
+            .as_ref()
+            .is_some_and(|shot| shot.task.is_finished())
+        {
+            return None;
+        }
+        s.window_shot.take().map(|shot| (shot, s.peek))
+    })
+    .flatten() else {
+        return;
     };
-    let image = match capture::grab(s.monitor, committed) {
+    let _ = KillTimer(Some(main), POLL_WINDOW_SHOT);
+    let image = shot
+        .task
+        .join()
+        .unwrap_or_else(|_| Err(Error::new(E_FAIL, "ウィンドウの撮影が中断されました")));
+    if let Err(e) = finish_still(main, peek, shot.previous, shot.work, shot.mode, image) {
+        error(main, e);
+    }
+}
+
+unsafe fn finish_still(
+    main: HWND,
+    peek: HWND,
+    previous: HWND,
+    work: RECT,
+    mode: Mode,
+    image: Result<Pixels>,
+) -> Result<()> {
+    let image = match image {
         Ok(image) => Rc::new(image),
         Err(e) => {
-            restore(prev);
+            restore(previous);
             return Err(e);
         }
     };
+    with(|s| s.previous = previous);
     set_capture(image.clone());
     if mode == Mode::Annotate {
         show_editor(main, peek)
     } else {
         match clipboard::copy(main, &image) {
             Ok(()) => {
-                restore(prev);
-                show_peek(peek, s.work)
+                restore(previous);
+                show_peek(peek, work)
             }
             Err(e) => {
                 show_editor(main, peek);
@@ -500,13 +610,7 @@ unsafe fn poll_update_check(h: HWND) {
         return;
     }
     let Some((channel, task)) = with(|s| {
-        if s.saving
-            || s.configuring
-            || s.menu_open
-            || s.selection.is_some()
-            || s.recording.active()
-            || !s.update_check.as_ref().is_some_and(JoinHandle::is_finished)
-        {
+        if s.capture_busy() || !s.update_check.as_ref().is_some_and(JoinHandle::is_finished) {
             return None;
         }
         s.configuring = true;
@@ -564,8 +668,17 @@ unsafe fn track_menu(h: HWND, m: HMENU) -> Result<usize> {
     GetCursorPos(&mut p)?;
     with(|s| s.menu_open = true);
     let _ = SetForegroundWindow(h);
-    let choice =
-        TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0 as usize;
+    // Capture may follow immediately; avoid leaving a menu animation on the desktop.
+    let choice = TrackPopupMenu(
+        m,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION,
+        p.x,
+        p.y,
+        None,
+        h,
+        None,
+    )
+    .0 as usize;
     with(|s| s.menu_open = false);
     let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
     Ok(choice)
@@ -594,20 +707,14 @@ unsafe fn menu(h: HWND) -> Result<()> {
     let previous = GetForegroundWindow();
     let m = CreatePopupMenu()?;
     let result = (|| -> Result<()> {
-        AppendMenuW(
+        targets::append(
             m,
-            MF_STRING,
-            QUICK,
-            &HSTRING::from(format!("範囲をコピー\t{quick}")),
+            [
+                format!("画像をコピー\t{quick}"),
+                format!("注釈付き撮影\t{annotate}"),
+                record.map_or_else(|| "録画".to_owned(), |key| format!("録画\t{key}")),
+            ],
         )?;
-        AppendMenuW(
-            m,
-            MF_STRING,
-            EDIT,
-            &HSTRING::from(format!("注釈付き撮影\t{annotate}")),
-        )?;
-        let record = record.map_or_else(|| "範囲録画".to_owned(), |key| format!("範囲録画\t{key}"));
-        AppendMenuW(m, MF_STRING, RECORD, &HSTRING::from(record))?;
         let has = state(|_| ()).is_some();
         AppendMenuW(
             m,
@@ -661,10 +768,10 @@ unsafe fn menu(h: HWND) -> Result<()> {
         append_update_channels(m, channel, !checking)?;
         AppendMenuW(m, MF_STRING, QUIT, w!("終了"))?;
         let choice = track_menu(h, m)?;
+        if let Some((intent, kind)) = targets::decode(choice) {
+            return start(intent, kind, previous);
+        }
         match choice {
-            QUICK => start(Intent::Still(Mode::QuickCopy), previous)?,
-            EDIT => start(Intent::Still(Mode::Annotate), previous)?,
-            RECORD => start(Intent::Record, previous)?,
             RECENT => {
                 if let Some(peek) = with(|s| {
                     s.previous = previous;
@@ -744,13 +851,14 @@ pub unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
             }
         }
         WM_TIMER if wp.0 == POLL_UPDATE => poll_update_check(h),
+        WM_TIMER if wp.0 == POLL_WINDOW_SHOT => poll_window_shot(h),
         WM_TIMER if wp.0 == recording::POLL_RECORDING => recording::poll(h),
         WM_DISPLAYCHANGE if with(|s| s.recording.active()) == Some(true) => recording::stop(h),
         WM_HOTKEY => {
             let action = with(|s| s.bindings.action(wp.0)).flatten();
             let result = match action {
                 Some(ShortcutAction::Still(mode)) => {
-                    start(Intent::Still(mode), GetForegroundWindow())
+                    start(Intent::Still(mode), Kind::Rectangle, GetForegroundWindow())
                 }
                 Some(ShortcutAction::Record) => recording::shortcut(h, GetForegroundWindow()),
                 None => Ok(()),

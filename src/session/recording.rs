@@ -1,11 +1,11 @@
 //! Recorder state belongs to the tray session, not the still-image editor.
-use super::{error, icon, put, restore, start, tip, track_menu, with, Intent};
+use super::{error, icon, put, restore, start, tip, track_menu, with, Intent, Kind};
 use crate::platform::{
+    capture::Target,
     recording::{Clip, Job, Outcome, Phase},
     save_dialog,
 };
 use std::{path::PathBuf, thread::JoinHandle};
-use tscs::drag::CaptureRegion;
 use windows::{
     core::{w, Error, Result, HSTRING},
     Win32::{
@@ -72,7 +72,7 @@ impl Recording {
     }
     pub fn tooltip(&self) -> &'static str {
         match self.status() {
-            None => "TSCS  ·  範囲撮影 / 注釈",
+            None => "TSCS  ·  画面撮影 / 録画",
             Some(Status::Capture(Phase::Starting)) => "TSCS  ·  録画を開始中",
             Some(Status::Capture(Phase::Recording)) => "TSCS  ·  録画中",
             Some(Status::Capture(Phase::Finalizing)) => "TSCS  ·  録画の停止処理中",
@@ -112,7 +112,7 @@ pub(super) unsafe fn shortcut(h: HWND, previous: HWND) -> Result<()> {
         return Ok(());
     }
     match with(|s| s.recording.status()).flatten() {
-        None => start(Intent::Record, previous),
+        None => start(Intent::Record, Kind::Rectangle, previous),
         Some(Status::Capture(Phase::Starting | Phase::Recording)) => {
             stop(h);
             Ok(())
@@ -132,9 +132,9 @@ fn start_timer(h: HWND) -> Result<()> {
     Ok(())
 }
 
-pub(super) unsafe fn begin(h: HWND, monitor: RECT, region: CaptureRegion) -> Result<()> {
+pub(super) unsafe fn begin(h: HWND, target: Target) -> Result<()> {
     start_timer(h)?;
-    match Job::start(monitor, region) {
+    match Job::start(target) {
         Ok(job) => {
             with(|s| s.recording.work = Some(Work::Capture(job)));
             refresh_tooltip(h);

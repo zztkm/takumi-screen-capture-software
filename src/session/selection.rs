@@ -8,6 +8,7 @@ pub(super) enum Mode {
     Annotate,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intent {
     Still(Mode),
     Record,
