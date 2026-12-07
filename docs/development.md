@@ -42,3 +42,15 @@ Windows で H.264 エンコーダーを使う統合テストは `cargo test --lo
 Windows で実際の GitHub Releases API への接続も確認する場合は `cargo test --locked checks_public_releases_over_https -- --ignored` を実行します。通常のテストはネットワークに接続しません。
 
 範囲選択と画像コアは Linux/WSL でも `cargo test --lib --locked` で検証できます。検出した不具合、Mutation Testing の比較、Kani・Miri の適用範囲と再現手順は [検証レポート](verification.md) にまとめています。
+
+## ウィンドウ切り替えの診断ログ
+
+**既知の問題（Alt+Tab）:** 検証環境では、短い Alt+Tab と Alt を長めに保持した場合の両方で `EVENT_SYSTEM_FOREGROUND` は届いたが、`EVENT_SYSTEM_SWITCHSTART` / `EVENT_SYSTEM_SWITCHEND` は記録されなかった。切り替え画面も汎用クラス `XamlExplorerHostIslandWindow` で、現行の補助判定では Alt+Tab の切り替え画面と識別できなかった。このため切り替え完了を検知できず、選択は一時停止のままになる。回避策は、切り替え後に通知領域の TSCS アイコンを左クリックして再開すること。Win+Tab での自動再開は実機で確認済み。
+
+起動中の TSCS を通知領域から終了し、以下のように起動します。最初に「ウィンドウ指定…」を始めたときから、切り替え通知と自動再開を待っている理由を指定したファイルに追記します。ウィンドウ名や撮影内容は記録しません。環境変数が未設定ならログは出ません。
+
+```powershell
+$env:TSCS_SWITCH_TRACE = Join-Path (Get-Location).Path 'target/window-switch-trace.log'
+Start-Process .\target\release\tscs.exe
+Remove-Item Env:TSCS_SWITCH_TRACE
+```

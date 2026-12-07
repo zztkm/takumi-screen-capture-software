@@ -1,17 +1,19 @@
 //! A live overlay consumes clicks without sending them to the window being selected.
 pub(super) mod frame;
+mod switching;
+mod trace;
 
 use super::{
     capture_target, error, hide_selection_overlay,
     overlays::{hide_peek, label, point},
-    restore, with, Intent,
+    restore, set_tooltip, track_menu, with, Intent,
 };
 use crate::{
     platform::capture::{self, Target, Window},
     redraw,
 };
 use windows::{
-    core::{Error, Result},
+    core::{w, Error, Result},
     Win32::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
@@ -19,7 +21,12 @@ use windows::{
     },
 };
 
+use std::time::Instant;
+use switching::{Evidence, Pause, Watch};
+
 const HOVER_TIMER: usize = 1;
+const AUTO_ESCAPE: i32 = 1;
+pub(super) const PAUSED_TOOLTIP: &str = "TSCS  ·  ウィンドウ選択を一時停止中（左クリックで再開）";
 
 #[derive(Clone, Copy)]
 enum Input {
@@ -36,6 +43,10 @@ pub(super) struct Picker {
     monitor: Option<RECT>,
     frame: Option<RECT>,
     pressed: Option<Window>,
+    paused: Option<Pause>,
+    watch: Option<Watch>,
+    evidence: Evidence,
+    foreground: HWND,
 }
 
 struct Update {
@@ -54,7 +65,15 @@ impl Picker {
             monitor: None,
             frame: None,
             pressed: None,
+            paused: None,
+            watch: None,
+            evidence: Evidence::default(),
+            foreground: HWND::default(),
         }
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.paused.is_some()
     }
 
     fn update(&mut self, point: POINT, hit: Option<(Window, RECT)>, input: Input) -> Update {
@@ -108,39 +127,71 @@ pub(super) unsafe fn start(intent: Intent, previous: HWND) -> Result<()> {
         .into_iter()
         .map(|m| m.rcMonitor)
         .collect();
-    let picker = Picker::new(intent, previous, monitors);
+    trace::event(format_args!("window selection started"));
+    let mut picker = Picker::new(intent, previous, monitors);
+    picker.watch = Some(Watch::start());
+    picker.foreground = h;
     let desktop = picker.desktop;
-    let (w, height) = capture::dimensions(desktop)?;
     hide_peek(peek);
     with(|s| s.window_picker = Some(picker));
-    let shown = (|| {
-        if SetTimer(Some(h), HOVER_TIMER, 32, None) == 0 {
-            return Err(Error::from_thread());
-        }
-        SetWindowPos(
-            h,
-            Some(HWND_TOPMOST),
-            desktop.left,
-            desktop.top,
-            w as i32,
-            height as i32,
-            SWP_SHOWWINDOW,
-        )?;
-        let _ = SetForegroundWindow(h);
-        if GetForegroundWindow() != h {
-            return Err(Error::new(
-                E_FAIL,
-                "ウィンドウ選択画面を有効にできませんでした",
-            ));
-        }
-        let _ = SetFocus(Some(h));
-        redraw(h);
-        update(h, Input::Hover)
-    })();
+    let shown = present(h, desktop, None);
     if shown.is_err() {
         let _ = close(h, false);
     }
     shown
+}
+
+unsafe fn present(h: HWND, desktop: RECT, keep_foreground: Option<HWND>) -> Result<()> {
+    let (w, height) = capture::dimensions(desktop)?;
+    let mut flags = SWP_SHOWWINDOW;
+    if keep_foreground.is_some() {
+        // Auto-resume without stealing focus. Keep the existing Esc action available while shown.
+        RegisterHotKey(Some(h), AUTO_ESCAPE, MOD_NOREPEAT, VK_ESCAPE.0 as u32).inspect_err(
+            |e| {
+                trace::event(format_args!("Esc registration failed: {:?}", e.code()));
+            },
+        )?;
+        flags |= SWP_NOACTIVATE;
+    }
+    if SetTimer(Some(h), HOVER_TIMER, 32, None) == 0 {
+        return Err(Error::from_thread());
+    }
+    SetWindowPos(
+        h,
+        Some(HWND_TOPMOST),
+        desktop.left,
+        desktop.top,
+        w as i32,
+        height as i32,
+        flags,
+    )?;
+    if keep_foreground.is_none() {
+        let _ = SetForegroundWindow(h);
+    }
+    if GetForegroundWindow() != keep_foreground.unwrap_or(h) {
+        return Err(Error::new(
+            E_FAIL,
+            "ウィンドウ選択画面を有効にできませんでした",
+        ));
+    }
+    if keep_foreground.is_none() {
+        let _ = SetFocus(Some(h));
+    }
+    redraw(h);
+    update(h, Input::Hover)
+}
+
+unsafe fn hide_layers(h: HWND, frame: HWND) -> Result<()> {
+    let _ = UnregisterHotKey(Some(h), AUTO_ESCAPE);
+    let frame_hidden = hide_selection_overlay(frame);
+    let overlay_hidden = hide_selection_overlay(h);
+    frame_hidden.and(overlay_hidden)
+}
+
+unsafe fn refresh_tooltip() {
+    if let Some((main, text)) = with(|s| (s.main, s.tooltip())) {
+        set_tooltip(main, text);
+    }
 }
 
 unsafe fn close(h: HWND, restore_focus: bool) -> Result<Option<Picker>> {
@@ -150,19 +201,196 @@ unsafe fn close(h: HWND, restore_focus: bool) -> Result<Option<Picker>> {
     else {
         return Ok(None);
     };
+    trace::event(format_args!(
+        "window selection closed (paused: {})",
+        picker.paused()
+    ));
     let _ = KillTimer(Some(h), HOVER_TIMER);
-    let frame_hidden = hide_selection_overlay(frame);
-    let overlay_hidden = hide_selection_overlay(h);
-    if restore_focus {
+    let hidden = hide_layers(h, frame);
+    if restore_focus && !picker.paused() {
         restore(picker.previous);
     }
-    frame_hidden.and(overlay_hidden)?;
+    if picker.paused() {
+        refresh_tooltip();
+    }
+    hidden?;
     Ok(Some(picker))
 }
 
-unsafe fn update(h: HWND, input: Input) -> Result<()> {
-    if with(|s| s.window_picker.is_some()) != Some(true) {
+unsafe fn pause(h: HWND, reason: &str) -> Result<()> {
+    let foreground = GetForegroundWindow();
+    let Some(frame) = with(|s| {
+        let picker = s.window_picker.as_mut()?;
+        if picker.paused() {
+            return None;
+        }
+        picker.evidence.sample(foreground);
+        picker.paused = Some(Pause::new(Instant::now()));
+        picker.monitor = None;
+        picker.frame = None;
+        picker.pressed = None;
+        Some(s.window_frame)
+    })
+    .flatten() else {
         return Ok(());
+    };
+    trace::event(format_args!("window selection paused: {reason}"));
+    trace::gate(None);
+    hide_layers(h, frame)?;
+    refresh_tooltip();
+    Ok(())
+}
+
+unsafe fn stop_auto(h: HWND) {
+    let _ = KillTimer(Some(h), HOVER_TIMER);
+    drop(with(|s| s.window_picker.as_mut()?.watch.take()).flatten());
+}
+
+unsafe fn resume(h: HWND, previous: HWND, automatic: bool) -> Result<()> {
+    trace::event(format_args!("resume requested (automatic: {automatic})"));
+    if !switching::on_current_desktop(h)? {
+        trace::event(format_args!(
+            "resume refused: overlay is not on the current virtual desktop"
+        ));
+        return Err(Error::new(
+            E_FAIL,
+            "元の仮想デスクトップに戻ってから、ウィンドウ選択を再開してください",
+        ));
+    }
+    if automatic && (GetForegroundWindow() != previous || !switching::input_released()) {
+        trace::event(format_args!("resume deferred: foreground or input changed"));
+        return Ok(());
+    }
+    let watch = Watch::start();
+    let Some((desktop, old_watch)) = with(|s| {
+        let picker = s.window_picker.as_mut()?;
+        picker.paused.take()?;
+        picker.previous = previous;
+        picker.foreground = if automatic { previous } else { h };
+        picker.evidence = Evidence::default();
+        Some((picker.desktop, picker.watch.replace(watch)))
+    })
+    .flatten() else {
+        return Ok(());
+    };
+    drop(old_watch);
+    if let Err(e) = present(h, desktop, automatic.then_some(previous)) {
+        // If activation/input registration failed, leave a usable manual fallback, not a shield.
+        pause(h, "present failed")?;
+        stop_auto(h);
+        return Err(e);
+    }
+    trace::event(format_args!(
+        "window selection resumed (automatic: {automatic})"
+    ));
+    refresh_tooltip();
+    Ok(())
+}
+
+unsafe fn poll(h: HWND) -> Result<()> {
+    let foreground = GetForegroundWindow();
+    let now = Instant::now();
+    let Some((expected, paused, expired, alt_open, blocker, menu_open)) = with(|s| {
+        let picker = s.window_picker.as_mut()?;
+        picker.evidence.sample(foreground);
+        Some((
+            picker.foreground,
+            picker.paused(),
+            picker.paused.as_ref().is_some_and(|p| p.expired(now)),
+            picker.evidence.alt_open(),
+            picker
+                .paused()
+                .then(|| picker.evidence.block_reason())
+                .flatten(),
+            s.menu_open,
+        ))
+    })
+    .flatten() else {
+        return Ok(());
+    };
+    if !paused {
+        return if alt_open {
+            pause(h, "SWITCHSTART")
+        } else if foreground != h && foreground != expected {
+            pause(h, "foreground changed")
+        } else {
+            update(h, Input::Hover)
+        };
+    }
+    if expired {
+        trace::event(format_args!("auto-resume timed out"));
+        stop_auto(h);
+    } else {
+        let blocker = blocker.or_else(|| {
+            if menu_open {
+                Some("tray menu open")
+            } else if !switching::ordinary_foreground(foreground) {
+                Some("foreground is not an ordinary window")
+            } else if !switching::input_released() {
+                Some("waiting for switch input release")
+            } else {
+                None
+            }
+        });
+        let candidate = blocker.is_none().then_some(foreground);
+        let ready = with(|s| {
+            s.window_picker
+                .as_mut()?
+                .paused
+                .as_mut()
+                .map(|p| p.ready(now, candidate))
+        })
+        .flatten();
+        let ready = ready == Some(true);
+        trace::gate(Some(blocker.unwrap_or(if ready {
+            "ready"
+        } else {
+            "waiting for stable foreground"
+        })));
+        if ready {
+            if let Err(e) = resume(h, foreground, true) {
+                trace::event(format_args!("auto-resume failed: {:?}", e.code()));
+                stop_auto(h);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn tray(main: HWND, left: bool) -> Result<()> {
+    let Some(h) = with(|s| s.window_overlay) else {
+        return Ok(());
+    };
+    let previous = GetForegroundWindow();
+    stop_auto(h);
+    if left {
+        return resume(h, previous, false);
+    }
+    let menu = CreatePopupMenu()?;
+    let result = (|| {
+        AppendMenuW(menu, MF_STRING, 1, w!("ウィンドウ選択を再開"))?;
+        AppendMenuW(menu, MF_STRING, 2, w!("ウィンドウ選択を中止"))?;
+        match track_menu(main, menu)? {
+            1 => resume(h, previous, false),
+            2 => close(h, false).map(|_| ()),
+            _ => Ok(()),
+        }
+    })();
+    let _ = DestroyMenu(menu);
+    result
+}
+
+unsafe fn update(h: HWND, input: Input) -> Result<()> {
+    let Some((expected, switching)) = with(|s| {
+        let p = s.window_picker.as_ref().filter(|p| !p.paused())?;
+        Some((p.foreground, p.evidence.alt_open()))
+    })
+    .flatten() else {
+        return Ok(());
+    };
+    let foreground = GetForegroundWindow();
+    if switching || (foreground != h && foreground != expected) {
+        return pause(h, "foreground or switch changed before input");
     }
     let point = match input {
         Input::Hover => {
@@ -246,13 +474,28 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             paint(h);
             return LRESULT(0);
         }
-        WM_TIMER if wp.0 == HOVER_TIMER => update(h, Input::Hover),
+        WM_TIMER if wp.0 == HOVER_TIMER => poll(h),
         WM_LBUTTONDOWN => update(h, Input::Press),
         WM_LBUTTONUP => update(h, Input::Release),
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => close(h, true).map(|_| ()),
+        WM_HOTKEY if wp.0 == AUTO_ESCAPE as usize => {
+            if with(|s| s.window_picker.as_ref().is_some_and(|p| !p.paused())) == Some(true) {
+                close(h, true).map(|_| ())
+            } else {
+                Ok(())
+            }
+        }
         WM_RBUTTONUP | WM_CLOSE | WM_DISPLAYCHANGE => close(h, true).map(|_| ()),
-        WM_CANCELMODE => close(h, false).map(|_| ()),
-        WM_ACTIVATE if wp.0 & 0xffff == 0 => close(h, false).map(|_| ()),
+        WM_CANCELMODE => pause(h, "WM_CANCELMODE"),
+        WM_ACTIVATE if wp.0 & 0xffff == 0 => {
+            // The new active HWND can be known before GetForegroundWindow reflects the change.
+            with(|s| {
+                if let Some(picker) = &mut s.window_picker {
+                    picker.evidence.sample(HWND(lp.0 as *mut _));
+                }
+            });
+            pause(h, "WM_ACTIVATE: inactive")
+        }
         _ => return DefWindowProcW(h, msg, wp, lp),
     };
     if let Err(e) = result {

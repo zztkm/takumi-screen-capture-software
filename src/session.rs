@@ -84,6 +84,17 @@ struct Live {
     update_check: Option<JoinHandle<Result<Option<String>>>>,
 }
 impl Live {
+    fn tooltip(&self) -> &'static str {
+        if self
+            .window_picker
+            .as_ref()
+            .is_some_and(window_picker::Picker::paused)
+        {
+            window_picker::PAUSED_TOOLTIP
+        } else {
+            self.recording.tooltip()
+        }
+    }
     fn folder(&mut self, format: Format) -> &mut Option<PathBuf> {
         match format {
             Format::Png => &mut self.png_folder,
@@ -136,13 +147,19 @@ unsafe fn error(h: HWND, e: Error) {
         MB_ICONERROR,
     );
 }
+unsafe fn set_tooltip(h: HWND, msg: &str) {
+    let mut i = icon(h);
+    i.uFlags = NIF_TIP;
+    put(msg, &mut i.szTip);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &i);
+}
 unsafe fn add_icon(main: HWND, app_icon: HICON) -> Result<()> {
     let mut i = icon(main);
     i.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     i.uCallbackMessage = TRAY;
     i.hIcon = app_icon;
     put(
-        with(|s| s.recording.tooltip()).unwrap_or("TSCS  ·  画面撮影 / 録画"),
+        with(|s| s.tooltip()).unwrap_or("TSCS  ·  画面撮影 / 録画"),
         &mut i.szTip,
     );
     if Shell_NotifyIconW(NIM_ADD, &i).as_bool() {
@@ -897,7 +914,17 @@ pub unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
             }
         }
         TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => {
-            if let Err(e) = menu(h) {
+            let result = if with(|s| {
+                s.window_picker
+                    .as_ref()
+                    .is_some_and(window_picker::Picker::paused)
+            }) == Some(true)
+            {
+                window_picker::tray(h, lp.0 as u32 == WM_LBUTTONUP)
+            } else {
+                menu(h)
+            };
+            if let Err(e) = result {
                 error(h, e)
             }
         }
