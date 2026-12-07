@@ -1,6 +1,6 @@
 [package]
 name = "tscs"
-version = "2026.12.0-dev.2"
+version = "2026.12.0-dev.3"
 edition = "2021"
 description = "Windows-native region capture and annotation"
 publish = false
