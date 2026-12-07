@@ -18,6 +18,7 @@ EXE は引数なしで起動できます。起動後は通知領域で待機し�
 | 場所 | 内容 |
 |---|---|
 | `src/main.rs`, `src/session.rs`, `src/session/` | 常駐・単一起動、ホットキー、範囲選択、非アクティブプレビュー、ウィンドウのライフサイクル |
+| `src/session/update.rs`, `src/session/update/` | 更新チャネル設定、GitHub Releases の照会、CalVer による新版の選択 |
 | `src/platform/` | GDI による画面取得、CF_DIB クリップボード、Windows の保存／フォルダー選択ダイアログ |
 | `src/editor/`, `src/gpu.rs` | 元画像座標の注釈モデル、Direct2D / DirectWrite の操作画面と原寸の合成。ウィンドウ描画は D3D11（必要なら WARP） |
 | `src/pixels.rs`, `src/png_file.rs` | BGRA 画像の切り出しと PNG 書き出し |
@@ -32,5 +33,7 @@ cargo test --locked
 ```
 
 テストは合成画像・一時ディレクトリ・テスト専用のレジストリキーを使います。利用者の設定やシステムクリップボードは変更せず、デスクトップも撮影しません。実機での受け入れ確認は [チェックリスト](acceptance.md) を参照してください。
+
+Windows で実際の GitHub Releases API への接続も確認する場合は `cargo test --locked checks_public_releases_over_https -- --ignored` を実行します。通常のテストはネットワークに接続しません。
 
 範囲選択と画像コアは Linux/WSL でも `cargo test --lib --locked` で検証できます。検出した不具合、Mutation Testing の比較、Kani・Miri の適用範囲と再現手順は [検証レポート](verification.md) にまとめています。

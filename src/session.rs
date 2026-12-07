@@ -4,6 +4,7 @@ mod overlays;
 mod save_folder;
 mod selection;
 mod shortcut_dialog;
+mod update;
 use crate::{
     pixels::Pixels,
     platform::{capture, clipboard, save_dialog},
@@ -12,8 +13,9 @@ use crate::{
 use hotkeys::{Bindings, Registration, Shortcuts};
 use overlays::{hide_peek, overlay_proc, peek_proc, show_peek};
 use selection::{Mode, Selection};
-use std::{cell::RefCell, mem::size_of, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, mem::size_of, path::PathBuf, rc::Rc, thread::JoinHandle};
 use tscs::drag::Drag;
+use update::Channel;
 use windows::{
     core::{w, Error, Result, HSTRING, PCWSTR},
     Win32::{
@@ -25,6 +27,7 @@ use windows::{
 const TRAY: u32 = WM_APP + 1;
 pub const ALREADY_RUNNING: u32 = WM_APP + 2;
 const RETRY_TRAY: usize = 7;
+const POLL_UPDATE: usize = 8;
 const QUICK: usize = 1;
 const EDIT: usize = 2;
 const RECENT: usize = 3;
@@ -33,6 +36,9 @@ const SAVE_RECENT: usize = 5;
 const SETTINGS: usize = 6;
 const SET_SAVE_FOLDER: usize = 7;
 const RESET_SAVE_FOLDER: usize = 8;
+const CHECK_UPDATE: usize = 9;
+const CHANNEL_STABLE: usize = 10;
+const CHANNEL_DEVELOPMENT: usize = 11;
 // Keep the original registry key so renaming the app does not reset settings.
 const SETTINGS_KEY: PCWSTR = w!("Software\\Capture Studio");
 
@@ -46,8 +52,11 @@ struct Live {
     taskbar_created: u32,
     saving: bool,
     configuring: bool,
+    menu_open: bool,
     bindings: Bindings<Registration>,
     save_folder: Option<PathBuf>,
+    update_channel: Channel,
+    update_check: Option<JoinHandle<Result<Option<String>>>>,
 }
 thread_local! {static LIVE:RefCell<Option<Live>>=const{RefCell::new(None)};}
 fn with<T>(f: impl FnOnce(&mut Live) -> T) -> Option<T> {
@@ -165,6 +174,13 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
         ));
         None
     });
+    let update_channel = Channel::load().unwrap_or_else(|e| {
+        warnings.push(format!(
+            "更新チャネルを読み込めないため、正式版だけを確認します。\n{}",
+            e.message()
+        ));
+        Channel::default()
+    });
     let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
     LIVE.with(|s| {
         *s.borrow_mut() = Some(Live {
@@ -177,8 +193,11 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             taskbar_created,
             saving: false,
             configuring: false,
+            menu_open: false,
             bindings,
             save_folder,
+            update_channel,
+            update_check: None,
         })
     });
     if warnings.is_empty() {
@@ -406,9 +425,93 @@ unsafe fn configure_save_folder(h: HWND) -> Result<()> {
     Ok(())
 }
 
+unsafe fn start_update_check(h: HWND, channel: Channel) -> Result<()> {
+    if SetTimer(Some(h), POLL_UPDATE, 200, None) == 0 {
+        return Err(Error::from_thread());
+    }
+    match std::thread::Builder::new().spawn(move || update::check(channel)) {
+        Ok(task) => {
+            with(|s| s.update_check = Some(task));
+            tip(h, "更新を確認しています…");
+            Ok(())
+        }
+        Err(e) => {
+            let _ = KillTimer(Some(h), POLL_UPDATE);
+            Err(Error::new(
+                E_FAIL,
+                format!("更新確認を開始できませんでした。\n{e}"),
+            ))
+        }
+    }
+}
+
+unsafe fn poll_update_check(h: HWND) {
+    // Do not interrupt a capture, menu, or save/configuration dialog with the result.
+    if !GetCapture().is_invalid() {
+        return;
+    }
+    let Some((channel, task)) = with(|s| {
+        if s.saving
+            || s.configuring
+            || s.menu_open
+            || s.selection.is_some()
+            || !s.update_check.as_ref().is_some_and(JoinHandle::is_finished)
+        {
+            return None;
+        }
+        s.configuring = true;
+        s.update_check.take().map(|task| (s.update_channel, task))
+    })
+    .flatten() else {
+        return;
+    };
+    let _ = KillTimer(Some(h), POLL_UPDATE);
+    match task.join() {
+        Ok(Ok(tag)) => {
+            if let Err(e) = update::show_result(h, channel, tag.as_deref()) {
+                error(h, e);
+            }
+        }
+        Ok(Err(e)) => error(
+            h,
+            Error::new(e.code(), format!("更新を確認できませんでした。\n{e}")),
+        ),
+        Err(_) => error(h, Error::new(E_FAIL, "更新確認が予期せず中断されました。")),
+    }
+    with(|s| s.configuring = false);
+}
+
+unsafe fn append_update_channels(menu: HMENU, channel: Channel, enabled: bool) -> Result<()> {
+    let submenu = CreatePopupMenu()?;
+    let result = (|| -> Result<()> {
+        for (id, option) in [
+            (CHANNEL_STABLE, Channel::Stable),
+            (CHANNEL_DEVELOPMENT, Channel::Development),
+        ] {
+            let mark = if channel == option {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            AppendMenuW(
+                submenu,
+                MF_STRING | mark,
+                id,
+                &HSTRING::from(option.label()),
+            )?;
+        }
+        let flags = MF_POPUP | if enabled { MF_ENABLED } else { MF_GRAYED };
+        AppendMenuW(menu, flags, submenu.0 as usize, w!("更新チャネル"))
+    })();
+    if result.is_err() {
+        let _ = DestroyMenu(submenu);
+    }
+    result
+}
+
 unsafe fn menu(h: HWND) -> Result<()> {
-    let Some((quick, annotate)) = with(|s| {
-        if s.saving || s.configuring || s.selection.is_some() {
+    let Some((quick, annotate, channel, checking)) = with(|s| {
+        if s.saving || s.configuring || s.menu_open || s.selection.is_some() {
             return None;
         }
         let label = |key| {
@@ -421,6 +524,8 @@ unsafe fn menu(h: HWND) -> Result<()> {
         Some((
             label(s.bindings.current.quick),
             label(s.bindings.current.annotate),
+            s.update_channel,
+            s.update_check.is_some(),
         ))
     })
     .flatten() else {
@@ -468,12 +573,26 @@ unsafe fn menu(h: HWND) -> Result<()> {
             RESET_SAVE_FOLDER,
             w!("PNG 保存の初期フォルダーを解除"),
         )?;
+        AppendMenuW(m, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(
+            m,
+            if checking { MF_GRAYED } else { MF_STRING },
+            CHECK_UPDATE,
+            if checking {
+                w!("更新を確認中…")
+            } else {
+                w!("更新を確認…")
+            },
+        )?;
+        append_update_channels(m, channel, !checking)?;
         AppendMenuW(m, MF_STRING, QUIT, w!("終了"))?;
         let mut p = POINT::default();
         GetCursorPos(&mut p)?;
+        with(|s| s.menu_open = true);
         let _ = SetForegroundWindow(h);
         let choice =
             TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0 as usize;
+        with(|s| s.menu_open = false);
         let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
         match choice {
             QUICK => start(Mode::QuickCopy, previous)?,
@@ -506,6 +625,21 @@ unsafe fn menu(h: HWND) -> Result<()> {
                 set_save_folder(None)?;
                 tip(h, "PNG 保存の初期フォルダーを Windows に任せます。");
             }
+            CHECK_UPDATE if !checking => start_update_check(h, channel)?,
+            CHANNEL_STABLE | CHANNEL_DEVELOPMENT if !checking => {
+                let next = if choice == CHANNEL_STABLE {
+                    Channel::Stable
+                } else {
+                    Channel::Development
+                };
+                next.save().map_err(|e| {
+                    Error::new(
+                        e.code(),
+                        format!("更新チャネルを保存できませんでした。\n{e}"),
+                    )
+                })?;
+                with(|s| s.update_channel = next);
+            }
             QUIT => {
                 let _ = DestroyWindow(h);
             }
@@ -533,6 +667,7 @@ pub unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
     }
     match msg {
         ALREADY_RUNNING => tip(h, "すでに通知領域で待機しています。"),
+        WM_TIMER if wp.0 == POLL_UPDATE => poll_update_check(h),
         WM_HOTKEY => {
             if let Some(mode) = with(|s| s.bindings.mode(wp.0)).flatten() {
                 if let Err(e) = start(mode, GetForegroundWindow()) {
