@@ -11,7 +11,7 @@ cargo build --release --locked
 .\target\release\tscs.exe
 ```
 
-EXE は引数なしで起動できます。起動後は通知領域で待機します。操作方法は [README](../README.md#使い方) を参照してください。インストーラーを作る場合は [配布ガイド](distribution.md) を参照してください。
+EXE は引数なしで起動できます。起動後は通知領域で待機します。操作方法は [README（日本語版）](../README.ja.md#使い方) を参照してください。インストーラーを作る場合は [配布ガイド](distribution.md) を参照してください。
 
 ## ソース構成
 

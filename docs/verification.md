@@ -25,7 +25,7 @@ Kani 0.68.0 / CBMC 6.11.0 で既存分を含む5ハーネスが成功した。�
 
 ## 何を仕様としたか
 
-公開物は Windows の常駐 EXE（`publish = false`）であり、外部向けの安定した Rust SDK はない。[操作説明](../README.md)・[受け入れ条件](acceptance.md)・Win32 の DIB/レジストリ形式を基準に、画面描画の見た目よりも「選んでいない情報を出力しない」「失敗しても再試行できる」を優先した。
+公開物は Windows の常駐 EXE（`publish = false`）であり、外部向けの安定した Rust SDK はない。[操作説明](../README.ja.md)・[受け入れ条件](acceptance.md)・Win32 の DIB/レジストリ形式を基準に、画面描画の見た目よりも「選んでいない情報を出力しない」「失敗しても再試行できる」を優先した。
 
 ```text
 トレイ／登録済みキー → session::start → GDI::freeze → Selection::complete

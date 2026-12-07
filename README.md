@@ -1,86 +1,90 @@
 # TSCS
 
-![青いフレームと朱色の矢印](assets/capture-studio.png)
+[日本語版](README.ja.md)
 
-**Takumi Screen Capture Software（TSCS）** は、Windows の画面を撮影・録画する常駐アプリです。画像はそのままコピーすることも、矢印などの注釈を付けてからコピーや保存をすることもできます。
+![A blue frame and a vermilion arrow](assets/capture-studio.png)
 
-## Windows へのインストール
+**Takumi Screen Capture Software (TSCS)** is a Windows system tray app for taking screenshots and recording your screen. You can copy a screenshot as-is, or add annotations such as arrows before copying or saving it.
 
-[GitHub Releases](https://github.com/zztkm/takumi-screen-capture-software/releases) から `TSCS-Setup-x64.exe` をダウンロードし、Windows 10/11（x64）で実行してください。管理者権限は不要です。スタートメニューから **TSCS** を起動し、削除するには Windows の「インストールされているアプリ」（Windows 10 では「アプリと機能」）を使います。更新・削除の前に、通知領域の TSCS アイコン → **終了** を選んでください。
+## Install on Windows
 
-バージョンに `-dev` または `-dev.N` が付くものは開発版です。WinGet のパッケージ ID は `zztkm.TakumiScreenCaptureSoftware` を予定しています（未登録）。
+Download `TSCS-Setup-x64.exe` from [GitHub Releases](https://github.com/zztkm/takumi-screen-capture-software/releases) and run it on Windows 10 or 11 (x64). Administrator privileges are not required. Launch **TSCS** from the Start menu. To uninstall it, use **Installed apps** in Windows Settings (**Apps & features** on Windows 10). Before updating or uninstalling, open the TSCS tray menu and select **Exit**.
 
-## 更新を確認する
+In this guide, TSCS menu and button labels are translated into English; the app displays them in Japanese.
 
-通知領域の TSCS アイコン → **更新を確認…** を選ぶと、GitHub Releases で現在より新しい版を探します。新版があれば、確認してからブラウザーでリリースページを開けます。ダウンロードとインストールは手動です。
+Versions ending in `-dev` or `-dev.N` are development builds. The planned WinGet package ID is `zztkm.TakumiScreenCaptureSoftware` (not yet published).
 
-| **更新チャネル** | 確認対象 |
+## Check for updates
+
+Select **Check for updates…** from the TSCS tray menu to look for a newer version on GitHub Releases. If an update is available, you can confirm that you want to open its release page in your browser. Downloads and installation are manual.
+
+| **Update channel** | Releases checked |
 |---|---|
-| **正式版のみ**（既定） | 正式版だけ |
-| **開発版も含む** | 正式版と `-dev` / `-dev.N` の開発版 |
+| **Stable only** (default) | Stable releases only |
+| **Include development builds** | Stable releases and `-dev` / `-dev.N` builds |
 
-チャネルの選択はユーザーごとに保存されます。正式版のみに戻しても古い版への入れ替えは案内しません。GitHub に接続するのは **更新を確認…** を選んだときだけです。
+The channel is saved per user. Switching back to the stable channel does not prompt you to downgrade. TSCS connects to GitHub only when you select **Check for updates…**.
 
-## 使い方
+## Usage
 
-起動するとエディターは開かず、通知領域のアイコンで待機します。TSCS アイコンのメニューで **画像をコピー**・**注釈付き撮影**・**録画** のいずれかを開き、撮影対象を選びます。
+TSCS starts in the Windows notification area without opening the editor. Open the TSCS tray menu, choose **Copy image**, **Capture with annotations**, or **Record**, then choose what to capture.
 
-| 撮影対象 | 操作 |
+| Capture target | How to select it |
 |---|---|
-| **矩形選択** | ポインターのあるモニターで範囲をドラッグし、離して確定します。 |
-| **ウィンドウ指定…** | ポインターを合わせるとウィンドウの周囲に枠が出ます。左クリックで確定します。別のウィンドウに一部が隠れている場合は、見えている部分をクリックすると、そのウィンドウだけを撮影できます。最小化中のウィンドウは選べません。 |
-| **フルスクリーン** | タスクバーを含むモニター全体が対象です。モニターが複数ある場合は一覧から1台を選びます。 |
+| **Rectangular selection** | Drag to select an area on the monitor under the pointer, then release to confirm. |
+| **Select a window…** | Hover over a window to outline it, then left-click to confirm. If another window partially covers it, click the visible portion to capture only the selected window. Minimized windows cannot be selected. |
+| **Full screen** | Captures an entire monitor, including the taskbar. If you have multiple monitors, choose one from the list. |
 
-| 操作（キーは既定値） | 結果 |
+| Action (default shortcuts) | Result |
 |---|---|
-| **Ctrl+Shift+C** → 範囲をドラッグ | 離すと選んだ範囲を撮影してコピー。元のチャットなどで **Ctrl+V**。短時間のプレビューはフォーカスを取らず、クリックすると編集できます。 |
-| **Ctrl+Shift+F8** → 範囲をドラッグ | クリップボードを変更せずにエディターを開きます。矢印を引いて **Ctrl+C** で完成画像をコピーし、貼り付け先に戻ります。 |
-| **Ctrl+S / PNG保存** | Windows の保存ダイアログで保存先を選びます。キャンセルしても編集状態は変わりません。 |
-| トレイ → 直前の画像を開く / PNG で保存 | プレビューが消えた後も、最後の1枚を再編集・保存できます。 |
-| トレイ → 録画 | 対象を確定すると録画を開始します。**録画を停止して保存…** で MP4 のファイル名と保存先を選びます。 |
-| エディターを閉じる / トレイ → 終了 | × は常駐に戻ります。「終了」はホットキーを解除し、アプリ内の画像を破棄します。 |
+| **Ctrl+Shift+C**, then drag to select an area | Release to capture and copy the selected area. Press **Ctrl+V** in your chat or another app to paste it. A brief preview appears without taking focus; click it to edit. |
+| **Ctrl+Shift+F8**, then drag to select an area | Opens the editor without changing the clipboard. Draw an arrow, press **Ctrl+C** to copy the finished image, then return to the app where you want to paste it. |
+| **Ctrl+S** / **Save PNG** | Opens the Windows Save dialog. Canceling leaves your edits intact. |
+| Tray menu → **Open last image** / **Save last image as PNG…** | Edit or save the last screenshot even after the preview disappears. |
+| Tray menu → **Record** | Recording starts when you confirm the target. Select **Stop recording and save…** to choose the MP4 filename and location. |
+| Close the editor / Tray menu → **Exit** | Closing the editor with **×** leaves TSCS running in the tray. **Exit** unregisters the hotkeys and discards the image held by the app. |
 
-ウィンドウ指定中に **Alt+Tab / Win+Tab** で切り替えると、選択画面を一時的に隠します（試験機能）。**Win+Tab** では、同じ仮想デスクトップで切り替えの完了を確認できたときに自動で再開します。
+While selecting a window, **Alt+Tab** or **Win+Tab** temporarily hides the picker (experimental). With **Win+Tab**, the picker resumes automatically if TSCS can detect that switching has finished on the same virtual desktop.
 
-**既知の問題:** 検証環境では **Alt+Tab** の切り替え完了を検知できず、自動で再開しません。切り替え後に通知領域の TSCS アイコンを左クリックすると再開できます。中止するにはアイコンを右クリックし、「ウィンドウ選択を中止」を選びます。
+**Known issue:** In testing, TSCS could not detect when an **Alt+Tab** switch finished, so the picker did not resume automatically. To resume, left-click the TSCS tray icon after switching. To cancel instead, right-click the icon and select **Cancel window selection**.
 
-矩形選択とウィンドウ指定は **Esc / 右クリック**、モニターの一覧では **Esc** で中止できます。エディターでは **1 / 2** で矢印・四角、**Ctrl+Z** で元に戻す、**Tab / Shift+Tab** で部品間を移動、**Space / Enter** でフォーカス中のボタンを操作できます。「元画像と比較」は表示だけを切り替えます。コピー・PNG に出力するのは、常に原寸の画像と確定済みの注釈です。
+Press **Esc** or right-click to cancel rectangular or window selection. Press **Esc** to dismiss the monitor list. In the editor, use **1** for the arrow tool and **2** for the rectangle tool, **Ctrl+Z** to undo, **Tab** / **Shift+Tab** to move between controls, and **Space** / **Enter** to activate the focused button. **Compare with original** changes only the preview. Copies and PNG exports always include the full-size image and all committed annotations.
 
-## 撮影・録画ショートカットを変更する
+## Change capture and recording shortcuts
 
-通知領域の TSCS アイコン → **ショートカット設定…** で、「範囲をコピー」「注釈付き撮影」「録画の開始・停止」の修飾キーとキーを選び、**保存**します。すぐに有効になり、次回起動時も同じ設定を使います。**既定に戻す → 保存**で元に戻せます。キャンセルでは設定は変わりません。
+In the TSCS tray menu, select **Shortcut settings…**, choose the modifiers and key for **Copy region**, **Capture with annotations**, or **Start/stop recording**, and click **Save**. Changes take effect immediately and persist across restarts. To restore the defaults, select **Restore defaults** and then **Save**. Canceling leaves your settings unchanged.
 
-**録画の開始・停止** は既定で **未設定** です。割り当てたキーを押すと範囲選択が始まります。録画中に同じキーを押すと停止し、MP4 のファイル名と保存先を選べます。キーを **未設定** に戻すと解除されます。未設定でもトレイから録画できます。
+**Start/stop recording** is unassigned by default. Once assigned, the shortcut opens the rectangular selection picker. Press it again while recording to stop and choose the MP4 filename and location. Set the key back to **Unassigned** to disable the shortcut. You can still record from the tray menu.
 
-A～Z・0～9 には Ctrl または Alt が必要です。F1～F11 と PrintScreen は単独でも選べます。エディター用の Ctrl+C / Ctrl+S / Ctrl+Z は変更されません。複数の操作に同じキーを選んだ場合や Windows・他アプリと競合する場合は、以前の設定が維持されます。キー設定は現在のユーザーにだけ適用されます。従来の撮影ショートカットは引き継がれ、レジストリキーは `HKCU\Software\Capture Studio` のままです。
+Keys A–Z and 0–9 require Ctrl or Alt. F1–F11 and Print Screen can be assigned without modifiers. The editor shortcuts Ctrl+C, Ctrl+S, and Ctrl+Z cannot be changed here. If you assign the same shortcut to multiple actions, or if it conflicts with Windows or another app, TSCS keeps your previous settings. Shortcut settings apply only to the current user. Existing capture shortcuts carry over, and the registry key remains `HKCU\Software\Capture Studio`.
 
-## 保存の初期フォルダーを変更する
+## Change the default save folder
 
-| 形式 | 初期フォルダーの既定値 | トレイで変更する項目 |
+| Format | Default folder | Tray menu command |
 |---|---|---|
-| PNG（画像） | Windows の **ピクチャ** | **PNG 保存の初期フォルダーを設定…** |
-| MP4（録画） | Windows の **ビデオ** | **MP4 保存の初期フォルダーを設定…** |
+| PNG (screenshots) | Windows **Pictures** folder | **Set default PNG save folder…** |
+| MP4 (recordings) | Windows **Videos** folder | **Set default MP4 save folder…** |
 
-フォルダーを選び、**このフォルダーを使う** を押します。設定は形式別・ユーザーごとに保存され、再起動後も有効です。PNG の設定は、エディターとトレイの両方に適用されます。保存ダイアログで別の場所を選んでも設定は変わりません。
+Select a folder and click **Use this folder**. Settings are saved separately for each format and each user, and persist across restarts. The PNG setting applies to both the editor and the tray menu. Choosing a different location in the Save dialog does not change the setting.
 
-各形式の **初期フォルダーを解除** を選ぶか、設定したフォルダーが利用できなくなると、上の既定値が使われます。ピクチャやビデオも開けない場合は、Windows が選ぶ場所で保存ダイアログが開きます。
+If you use the tray command to reset the folder for a format, or if the configured folder becomes unavailable, TSCS uses the default shown above. If Pictures or Videos is also unavailable, the Save dialog opens in a location chosen by Windows.
 
-## 録画
+## Recording
 
-- エディターを閉じた状態で、トレイから **録画** を開き、対象を選びます。選択をキャンセルした場合は録画しません。**録画を停止して保存…** を選ぶと、録画を停止してから MP4 のファイル名と保存先を選べます。保存ダイアログをキャンセルしても録画は残り、トレイの **録画を保存…** または **録画を破棄…** で扱えます。新たに録画するには、先に未保存の録画を保存または破棄してください。
-- 録画を残さない場合は **録画を停止して破棄…** を選び、確認で **はい** を押します。名前や保存先を尋ねずに一時ファイルを削除します。**いいえ** では録画を続けます。
-- **音声なしの SDR / H.264 MP4** です。TSCS 独自の録画解像度の上限・下限はありません。録画できる寸法は GPU と H.264 エンコーダーに依存し、非対応のサイズではエラーになります。30 fps が目標ですが、範囲が広いほど負荷がかかり、実際のフレームレートは環境によって下がります。奇数寸法は右端・下端を必要な分だけ黒で補います。矩形・フルスクリーン録画では、範囲内に表示されるウィンドウや停止メニューも映ります。
-- ウィンドウ録画中に対象を閉じる、最小化する、またはサイズを変更すると、自動で録画を停止します。既に録画した映像があれば保存できます。
-- 録画には Windows Graphics Capture と Media Foundation の H.264 エンコーダーが必要です。Windows N では Media Feature Pack が必要です。ウィンドウの静止画撮影にも Windows Graphics Capture が必要ですが、矩形・フルスクリーンの静止画撮影には不要です。
-- 録画中は Windows の一時フォルダーに書き込みます。保存を選んだ場合だけ指定先に MP4 を作成し、既存ファイルは上書きしません。保存に失敗しても、TSCS が動いている間は保存先を選び直せます。
+- With the editor closed, select **Record** from the tray menu and choose a target. No recording starts if you cancel the selection. Select **Stop recording and save…** to stop and choose the MP4 filename and location. If you cancel the Save dialog, the recording is kept. You can then select **Save recording…** or **Discard recording…** from the tray menu. Save or discard the pending recording before starting a new one.
+- To stop without keeping the recording, select **Stop recording and discard…**, then confirm with **Yes**. TSCS deletes the temporary file without asking for a filename or location. Select **No** to continue recording.
+- Recordings are **SDR H.264 MP4 files with no audio**. TSCS does not impose its own minimum or maximum recording resolution. Supported dimensions depend on your GPU and H.264 encoder; unsupported sizes return an error. The target is 30 fps, but larger capture areas require more resources and actual frame rates may be lower. Frames with odd dimensions are padded with black pixels on the right or bottom as needed. Region and full-screen recordings include any windows or recording controls visible in the capture area.
+- If you close, minimize, or resize the target window during window recording, TSCS stops recording automatically. You can save any footage already captured.
+- Recording requires Windows Graphics Capture and the Media Foundation H.264 encoder. On Windows N editions, the Media Feature Pack is required. Window screenshots also require Windows Graphics Capture, but rectangular and full-screen screenshots do not.
+- TSCS writes recordings to the Windows temporary folder while recording. It creates the MP4 at the chosen location only when you save, and never overwrites an existing file. If saving fails, you can choose another location while TSCS is still running.
 
-## 保存と制限
+## Saving and limitations
 
-- 静止画はユーザーが対象を確定したときだけ撮影します。矩形選択中は半透明の選択画面の背後で画面が動き続け、マウスを離してから選んだ範囲だけを撮影します。**明示的に保存するまではメモリ上だけ**です。画像の自動履歴やネットワーク送信はありません。OS のクリップボード履歴は別管理です。
-- PNG は保存先と同じディレクトリの一時ファイルへ書き込み、成功してから置き換えます。コピー／保存に失敗しても直前の画像と注釈を保持します。
-- 起動時に登録できなかったキーはトレイメニューで「未登録」と表示します。その場合もメニューから撮影でき、「ショートカット設定」で別のキーに変更できます。
-- 複数モニターをまとめたフルスクリーンやモニターをまたぐ矩形選択、保護された映像、HDR 色管理、音声録音、再編集可能なプロジェクト保存は対象外です。
+- TSCS takes a screenshot only after you confirm the target. During rectangular selection, the desktop remains live behind a translucent overlay. Only the selected area is captured, and only after you release the mouse button. **Screenshots stay in memory until you explicitly save them.** TSCS does not keep an automatic screenshot history or send screenshots over the network. Windows clipboard history is managed separately.
+- TSCS writes PNGs to a temporary file in the destination folder and moves it into place after the write succeeds. If copying or saving fails, the last image and its annotations are kept.
+- If a hotkey cannot be registered at startup, the tray menu marks it as **Not registered**. You can still capture from the menu and assign a different key under **Shortcut settings…**.
+- TSCS does not support full-screen capture across multiple monitors, rectangular selections spanning monitors, protected video, HDR color management, audio recording, or saving editable projects.
 
-## 開発
+## Development
 
-ソースからのビルド・起動とテストは [開発ガイド](docs/development.md) を、インストーラーの作成とリリース手順は [配布ガイド](docs/distribution.md) を参照してください。
+See the [development guide](docs/development.md) for building, running, and testing from source, and the [distribution guide](docs/distribution.md) for creating installers and publishing releases. Both guides are in Japanese.
