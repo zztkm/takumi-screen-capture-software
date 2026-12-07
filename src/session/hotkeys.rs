@@ -41,7 +41,7 @@ pub(super) struct Shortcut {
 }
 impl Shortcut {
     // A stable, unique RegisterHotKey ID per chord (not per action). This lets
-    // us keep unchanged bindings registered, even when the two actions swap.
+    // us keep unchanged bindings registered, even when chords move between actions.
     fn id(self) -> u16 {
         u16::from_be_bytes([self.modifiers, self.key])
     }
@@ -79,6 +79,7 @@ impl fmt::Display for Shortcut {
 pub(super) struct Shortcuts {
     pub quick: Shortcut,
     pub annotate: Shortcut,
+    pub record: Option<Shortcut>,
 }
 impl Default for Shortcuts {
     fn default() -> Self {
@@ -91,26 +92,45 @@ impl Default for Shortcuts {
                 modifiers: CTRL | SHIFT,
                 key: VK_F8.0 as u8,
             },
+            record: None,
         }
     }
 }
 impl Shortcuts {
+    pub fn configured(self) -> impl Iterator<Item = Shortcut> {
+        [Some(self.quick), Some(self.annotate), self.record]
+            .into_iter()
+            .flatten()
+    }
+
     fn validate(self) -> Result<()> {
         self.quick.validate()?;
         self.annotate.validate()?;
-        if self.quick == self.annotate {
+        if let Some(record) = self.record {
+            record.validate()?;
+        }
+        if self.quick == self.annotate
+            || matches!(self.record, Some(r) if r == self.quick || r == self.annotate)
+        {
             return Err(Error::new(
                 E_INVALIDARG,
-                "2つの撮影操作には別々のショートカットを選んでください。",
+                "各操作には別々のショートカットを選んでください。",
             ));
         }
         Ok(())
     }
-    fn packed(self) -> u32 {
-        u32::from(self.quick.id()) | (u32::from(self.annotate.id()) << 16)
+    fn packed(self) -> u64 {
+        u64::from(self.quick.id())
+            | (u64::from(self.annotate.id()) << 16)
+            | (u64::from(self.record.map_or(0, Shortcut::id)) << 32)
     }
-    fn unpack(value: u32) -> Result<Self> {
-        let [q, qm, a, am] = value.to_le_bytes();
+    fn unpack(value: u64) -> Result<Self> {
+        let [q, qm, a, am, r, rm, 0, 0] = value.to_le_bytes() else {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "キー設定の形式が正しくありません。",
+            ));
+        };
         let pair = Self {
             quick: Shortcut {
                 modifiers: qm,
@@ -120,6 +140,10 @@ impl Shortcuts {
                 modifiers: am,
                 key: a,
             },
+            record: ((r, rm) != (0, 0)).then_some(Shortcut {
+                modifiers: rm,
+                key: r,
+            }),
         };
         pair.validate()?;
         Ok(pair)
@@ -128,43 +152,27 @@ impl Shortcuts {
         Self::load_from(SETTINGS_KEY)
     }
     fn load_from(subkey: PCWSTR) -> Result<Self> {
-        let mut value = 0u32;
-        let mut size = size_of_val(&value) as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                subkey,
-                STORE_VALUE,
-                RRF_RT_REG_DWORD,
-                None,
-                Some((&raw mut value).cast()),
-                Some(&mut size),
-            )
-        };
-        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
-            return Ok(Self::default());
+        if let Some(value) = read_value(subkey, STORE_VALUE, RRF_RT_REG_QWORD)? {
+            return Self::unpack(u64::from_le_bytes(value));
         }
-        status.ok()?;
-        if size != size_of_val(&value) as u32 {
-            return Err(Error::new(
-                E_INVALIDARG,
-                "キー設定のデータ長が正しくありません。",
-            ));
+        // V1 held only the two still-image actions. Load them unchanged and leave recording unset.
+        match read_value(subkey, STORE_VALUE_V1, RRF_RT_REG_DWORD)? {
+            Some(value) => Self::unpack(u64::from(u32::from_le_bytes(value))),
+            None => Ok(Self::default()),
         }
-        Self::unpack(value)
     }
     pub fn save(self) -> Result<()> {
         self.save_to(SETTINGS_KEY)
     }
     fn save_to(self, subkey: PCWSTR) -> Result<()> {
         let value = self.packed();
-        // One value for both bindings: never persist half of an update.
+        // One value for all bindings: never persist half of an update.
         unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 subkey,
                 STORE_VALUE,
-                REG_DWORD.0,
+                REG_QWORD.0,
                 Some((&raw const value).cast()),
                 size_of_val(&value) as u32,
             )
@@ -173,7 +181,45 @@ impl Shortcuts {
         }
     }
 }
-const STORE_VALUE: PCWSTR = w!("CaptureShortcutsV1");
+const STORE_VALUE: PCWSTR = w!("CaptureShortcutsV2");
+const STORE_VALUE_V1: PCWSTR = w!("CaptureShortcutsV1");
+
+fn read_value<const N: usize>(
+    subkey: PCWSTR,
+    name: PCWSTR,
+    kind: REG_ROUTINE_FLAGS,
+) -> Result<Option<[u8; N]>> {
+    let mut value = [0u8; N];
+    let mut size = N as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            kind,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(None);
+    }
+    status.ok()?;
+    if size != N as u32 {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "キー設定のデータ長が正しくありません。",
+        ));
+    }
+    Ok(Some(value))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Still(Mode),
+    Record,
+}
 
 pub(super) struct Registration {
     window: HWND,
@@ -213,8 +259,8 @@ pub(super) struct Bindings<R> {
 }
 impl<R> Bindings<R> {
     pub fn startup(current: Shortcuts, mut acquire: impl FnMut(Shortcut) -> Result<R>) -> Self {
-        let active = [current.quick, current.annotate]
-            .into_iter()
+        let active = current
+            .configured()
             .filter_map(|s| acquire(s).ok().map(|r| (s, r)))
             .collect();
         Self { current, active }
@@ -222,16 +268,25 @@ impl<R> Bindings<R> {
     pub fn registered(&self, key: Shortcut) -> bool {
         self.active.iter().any(|(s, _)| *s == key)
     }
-    pub fn mode(&self, id: usize) -> Option<Mode> {
+    pub fn label(&self, key: Shortcut) -> String {
+        if self.registered(key) {
+            key.to_string()
+        } else {
+            format!("{key} (未登録)")
+        }
+    }
+    pub fn action(&self, id: usize) -> Option<Action> {
         let &(s, _) = self
             .active
             .iter()
             .find(|(s, _)| usize::from(s.id()) == id)?;
-        Some(if self.current.quick == s {
-            Mode::QuickCopy
+        if self.current.quick == s {
+            Some(Action::Still(Mode::QuickCopy))
+        } else if self.current.annotate == s {
+            Some(Action::Still(Mode::Annotate))
         } else {
-            Mode::Annotate
-        })
+            (self.current.record == Some(s)).then_some(Action::Record)
+        }
     }
     pub fn apply(
         &mut self,
@@ -240,16 +295,16 @@ impl<R> Bindings<R> {
         save: impl FnOnce(Shortcuts) -> Result<()>,
     ) -> Result<()> {
         wanted.validate()?;
-        let keys = [wanted.quick, wanted.annotate];
         let mut staged = Vec::new();
-        for s in keys {
+        for s in wanted.configured() {
             if !self.registered(s) {
                 staged.push((s, acquire(s)?));
             }
         }
         // On either failure, only the new registrations drop; old keys still work.
         save(wanted)?;
-        self.active.retain(|(s, _)| keys.contains(s));
+        self.active
+            .retain(|(s, _)| wanted.configured().any(|new| new == *s));
         self.active.extend(staged);
         self.current = wanted;
         Ok(())
@@ -265,7 +320,21 @@ mod tests {
         let defaults = Shortcuts::default();
         assert_eq!(defaults.quick.to_string(), "Ctrl+Shift+C");
         assert_eq!(defaults.annotate.to_string(), "Ctrl+Shift+F8");
+        assert_eq!(defaults.record, None);
         assert_eq!(Shortcuts::unpack(defaults.packed()).unwrap(), defaults);
+        let with_record = Shortcuts {
+            record: Some(Shortcut {
+                modifiers: 0,
+                key: F11,
+            }),
+            ..defaults
+        };
+        assert_eq!(
+            Shortcuts::unpack(with_record.packed()).unwrap(),
+            with_record
+        );
+        assert!(Shortcuts::unpack(defaults.packed() | (1 << 48)).is_err());
+        assert!(Shortcuts::unpack(defaults.packed() | (u64::from(CTRL) << 40)).is_err());
         for (m, k) in [(CTRL | ALT, b'3'), (ALT, b'Z'), (0, PRINT), (SHIFT, F11)] {
             let s = Shortcuts {
                 quick: Shortcut {
@@ -296,6 +365,14 @@ mod tests {
         }
         .validate()
         .is_err());
+        for key in defaults.configured() {
+            assert!(Shortcuts {
+                record: Some(key),
+                ..defaults
+            }
+            .validate()
+            .is_err());
+        }
     }
     #[test]
     fn first_run_save_and_reload_in_a_private_registry_key() -> Result<()> {
@@ -318,8 +395,20 @@ mod tests {
         let swapped = Shortcuts {
             quick: s.annotate,
             annotate: s.quick,
+            ..s
         };
-        swapped.save_to(key)?;
+        let v1 = (swapped.packed() as u32).to_le_bytes();
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                STORE_VALUE_V1,
+                REG_DWORD.0,
+                Some(v1.as_ptr().cast()),
+                v1.len() as u32,
+            )
+            .ok()?;
+        }
         assert_eq!(Shortcuts::load_from(key)?, swapped);
         // A truncated DWORD would decode as the valid pair F1/F8 if zero-padded.
         let partial = [F1, 0, VK_F8.0 as u8];
@@ -327,7 +416,7 @@ mod tests {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 key,
-                STORE_VALUE,
+                STORE_VALUE_V1,
                 REG_DWORD.0,
                 Some(partial.as_ptr().cast()),
                 partial.len() as u32,
@@ -335,8 +424,17 @@ mod tests {
             .ok()?;
         }
         assert!(Shortcuts::load_from(key).is_err());
-        s.save_to(key)?;
-        assert_eq!(Shortcuts::load_from(key)?, s);
+        let with_record = Shortcuts {
+            record: Some(Shortcut {
+                modifiers: 0,
+                key: F11,
+            }),
+            ..swapped
+        };
+        with_record.save_to(key)?;
+        assert_eq!(Shortcuts::load_from(key)?, with_record);
+        swapped.save_to(key)?;
+        assert_eq!(Shortcuts::load_from(key)?, swapped);
         Ok(())
     }
     struct Lease<'a>(u16, &'a RefCell<HashSet<u16>>);
@@ -365,22 +463,23 @@ mod tests {
                 )
             };
             let raw = u32::from_le_bytes([q.0, q.1, a.0, a.1]);
-            let decoded = Shortcuts::unpack(raw);
+            let decoded = Shortcuts::unpack(u64::from(raw));
             assert_eq!(decoded.is_ok(), q != a && allowed(q) && allowed(a));
             if let Ok(s) = decoded {
                 assert_eq!((s.quick.key, s.quick.modifiers), q);
                 assert_eq!((s.annotate.key, s.annotate.modifiers), a);
-                assert_eq!(s.packed(), raw);
+                assert_eq!(s.record, None);
+                assert_eq!(s.packed(), u64::from(raw));
             }
         }
 
         #[test]
         fn updates_match_transaction_model(
             startup_blocked in 0..4u8,
-            ops in proptest::collection::vec((0..4usize, 0..4usize, 0..16u8, proptest::bool::ANY), 1..65),
+            ops in proptest::collection::vec((0..4usize, 0..4usize, proptest::option::of(0..4usize), 0..16u8, proptest::bool::ANY), 1..65),
         ) {
             let keys = [F1, F1 + 1, F1 + 2, F11].map(|key| Shortcut { key, modifiers: 0 });
-            let pair = |q: usize, a: usize| Shortcuts { quick: keys[q], annotate: keys[a] };
+            let config = |q: usize, a: usize, r: Option<usize>| Shortcuts { quick: keys[q], annotate: keys[a], record: r.map(|i| keys[i]) };
             let held = RefCell::new(HashSet::new());
             let acquire = |s: Shortcut, blocked: u8| {
                 let i = keys.iter().position(|k| *k == s).unwrap();
@@ -390,13 +489,14 @@ mod tests {
                 assert!(held.borrow_mut().insert(s.id()), "must reuse an existing lease");
                 Ok(Lease(s.id(), &held))
             };
-            let mut saved = pair(0, 1);
+            let mut saved = config(0, 1, None);
             let mut live = Bindings::startup(saved, |s| acquire(s, startup_blocked));
             let mut active = 3 & !startup_blocked;
-            for (q, a, blocked, writable) in ops {
-                let wanted = pair(q, a);
-                let mask = (1 << q) | (1 << a);
-                let can_stage = q != a && mask & !active & blocked == 0;
+            for (q, a, r, blocked, writable) in ops {
+                let wanted = config(q, a, r);
+                let mask = (1u8 << q) | (1 << a) | r.map_or(0, |i| 1 << i);
+                let distinct = mask.count_ones() == 2 + u32::from(r.is_some());
+                let can_stage = distinct && mask & !active & blocked == 0;
                 let mut attempted = false;
                 let res = live.apply(wanted, |s| acquire(s, blocked), |v| {
                     attempted = true;
@@ -413,8 +513,15 @@ mod tests {
                 for (i, &s) in keys.iter().enumerate() {
                     let leased = active & (1 << i) != 0;
                     assert_eq!(held.borrow().contains(&s.id()), leased);
-                    let mode = if s == saved.quick { Mode::QuickCopy } else { Mode::Annotate };
-                    assert_eq!(live.mode(s.id().into()), leased.then_some(mode));
+                    let expected = if !leased { None } else if s == saved.quick {
+                        Some(Action::Still(Mode::QuickCopy))
+                    } else if s == saved.annotate {
+                        Some(Action::Still(Mode::Annotate))
+                    } else {
+                        assert_eq!(saved.record, Some(s));
+                        Some(Action::Record)
+                    };
+                    assert_eq!(live.action(s.id().into()), expected);
                 }
             }
             drop(live);
@@ -441,6 +548,7 @@ mod tests {
                 modifiers: ALT,
                 key: b'B',
             },
+            ..original
         };
         let mut live = Bindings::startup(original, acquire);
         let other_app = acquire(next.annotate).unwrap();
@@ -461,14 +569,18 @@ mod tests {
             held.borrow().clone(),
             HashSet::from([next.quick.id(), next.annotate.id()])
         );
-        assert_eq!(live.mode(original.quick.id().into()), None);
+        assert_eq!(live.action(original.quick.id().into()), None);
         let swapped = Shortcuts {
             quick: next.annotate,
             annotate: next.quick,
+            ..next
         };
         live.apply(swapped, |_| panic!("already held"), |_| Ok(()))
             .unwrap();
-        assert_eq!(live.mode(next.quick.id().into()), Some(Mode::Annotate));
+        assert_eq!(
+            live.action(next.quick.id().into()),
+            Some(Action::Still(Mode::Annotate))
+        );
     }
     #[test]
     fn retry_unavailable_startup_key_without_releasing_working_one() {

@@ -1,4 +1,5 @@
 use super::SETTINGS_KEY;
+use crate::platform::save_dialog::Format;
 use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -9,21 +10,27 @@ use windows::{
     Win32::{Foundation::*, System::Registry::*},
 };
 
-const VALUE: PCWSTR = w!("PngInitialFolder");
 const MAX_PATH_UNITS: usize = 32_768; // Includes the terminating NUL.
 
-pub(super) fn load() -> Result<Option<PathBuf>> {
-    load_from(SETTINGS_KEY)
+fn value(format: Format) -> PCWSTR {
+    match format {
+        Format::Png => w!("PngInitialFolder"),
+        Format::Mp4 => w!("Mp4InitialFolder"),
+    }
 }
 
-fn load_from(subkey: PCWSTR) -> Result<Option<PathBuf>> {
+pub(super) fn load(format: Format) -> Result<Option<PathBuf>> {
+    load_from(SETTINGS_KEY, format)
+}
+
+fn load_from(subkey: PCWSTR, format: Format) -> Result<Option<PathBuf>> {
     let mut data = vec![0u16; MAX_PATH_UNITS];
     let mut bytes = size_of_val(data.as_slice()) as u32;
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             subkey,
-            VALUE,
+            value(format),
             RRF_RT_REG_SZ,
             None,
             Some(data.as_mut_ptr().cast()),
@@ -46,13 +53,13 @@ fn load_from(subkey: PCWSTR) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-pub(super) fn save(folder: Option<&Path>) -> Result<()> {
-    save_to(SETTINGS_KEY, folder)
+pub(super) fn save(format: Format, folder: Option<&Path>) -> Result<()> {
+    save_to(SETTINGS_KEY, format, folder)
 }
 
-fn save_to(subkey: PCWSTR, folder: Option<&Path>) -> Result<()> {
+fn save_to(subkey: PCWSTR, format: Format, folder: Option<&Path>) -> Result<()> {
     let Some(folder) = folder else {
-        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey, VALUE) };
+        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey, value(format)) };
         return match status {
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
             status => status.ok(),
@@ -68,7 +75,7 @@ fn save_to(subkey: PCWSTR, folder: Option<&Path>) -> Result<()> {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             subkey,
-            VALUE,
+            value(format),
             REG_SZ.0,
             Some(data.as_ptr().cast()),
             size_of_val(data.as_slice()) as u32,
@@ -86,7 +93,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn folder_setting_round_trips_and_can_be_cleared() -> Result<()> {
+    fn folder_settings_round_trip_and_can_be_cleared_independently() -> Result<()> {
         let key = windows::core::HSTRING::from(format!(
             "Software\\TSCS-Test-SaveFolder-{}",
             std::process::id()
@@ -102,15 +109,21 @@ mod tests {
         }
         let _cleanup = Cleanup(key);
 
-        save_to(key, None)?;
-        assert_eq!(load_from(key)?, None);
-        let folder = Path::new(r"C:\撮影 スクリーンショット📷\PNG");
-        save_to(key, Some(folder))?;
-        assert_eq!(load_from(key)?.as_deref(), Some(folder));
-        assert!(save_to(key, Some(Path::new("relative"))).is_err());
-        assert_eq!(load_from(key)?.as_deref(), Some(folder));
-        save_to(key, None)?;
-        assert_eq!(load_from(key)?, None);
+        use Format::{Mp4, Png};
+        save_to(key, Png, None)?;
+        assert_eq!(load_from(key, Png)?, None);
+        assert_eq!(load_from(key, Mp4)?, None);
+        let images = Path::new(r"C:\撮影 スクリーンショット📷\PNG");
+        let videos = Path::new(r"D:\録画 ビデオ");
+        save_to(key, Png, Some(images))?;
+        save_to(key, Mp4, Some(videos))?;
+        assert_eq!(load_from(key, Png)?.as_deref(), Some(images));
+        assert_eq!(load_from(key, Mp4)?.as_deref(), Some(videos));
+        assert!(save_to(key, Mp4, Some(Path::new("relative"))).is_err());
+        assert_eq!(load_from(key, Mp4)?.as_deref(), Some(videos));
+        save_to(key, Mp4, None)?;
+        assert_eq!(load_from(key, Mp4)?, None);
+        assert_eq!(load_from(key, Png)?.as_deref(), Some(images));
         Ok(())
     }
 }

@@ -1,4 +1,3 @@
-use super::selection::Mode;
 use super::{cancel, error, finish, show_editor, with};
 use crate::{platform::capture, redraw, state};
 use windows::Win32::{
@@ -82,11 +81,7 @@ pub(super) unsafe extern "system" fn overlay_proc(
                     } else {
                         format!(
                             "{}   |   ドラッグして選択   ·   Esc で中止",
-                            if s.mode == Mode::Annotate {
-                                "注釈付き撮影"
-                            } else {
-                                "範囲をコピー"
-                            }
+                            s.intent.label()
                         )
                     };
                     let x = (s.monitor.right - s.monitor.left) / 2;

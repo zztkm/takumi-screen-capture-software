@@ -1,6 +1,10 @@
 //! Tray, selection and preview window lifecycle. Only an explicit command can start a capture.
+
+// TODO(recording): Add system and microphone audio capture and A/V sync after the video-only MVP.
+
 mod hotkeys;
 mod overlays;
+mod recording;
 mod save_folder;
 mod selection;
 mod shortcut_dialog;
@@ -10,9 +14,10 @@ use crate::{
     platform::{capture, clipboard, save_dialog},
     png_file, redraw, set_capture, state,
 };
-use hotkeys::{Bindings, Registration, Shortcuts};
+use hotkeys::{Action as ShortcutAction, Bindings, Registration, Shortcuts};
 use overlays::{hide_peek, overlay_proc, peek_proc, show_peek};
-use selection::{Mode, Selection};
+use save_dialog::Format;
+use selection::{Intent, Mode, Selection};
 use std::{cell::RefCell, mem::size_of, path::PathBuf, rc::Rc, thread::JoinHandle};
 use tscs::drag::Drag;
 use update::Channel;
@@ -39,6 +44,9 @@ const RESET_SAVE_FOLDER: usize = 8;
 const CHECK_UPDATE: usize = 9;
 const CHANNEL_STABLE: usize = 10;
 const CHANNEL_DEVELOPMENT: usize = 11;
+const RECORD: usize = 12;
+const SET_MP4_FOLDER: usize = 13;
+const RESET_MP4_FOLDER: usize = 14;
 // Keep the original registry key so renaming the app does not reset settings.
 const SETTINGS_KEY: PCWSTR = w!("Software\\Capture Studio");
 
@@ -53,10 +61,27 @@ struct Live {
     saving: bool,
     configuring: bool,
     menu_open: bool,
+    recording: recording::Recording,
     bindings: Bindings<Registration>,
-    save_folder: Option<PathBuf>,
+    png_folder: Option<PathBuf>,
+    mp4_folder: Option<PathBuf>,
     update_channel: Channel,
     update_check: Option<JoinHandle<Result<Option<String>>>>,
+}
+impl Live {
+    fn folder(&mut self, format: Format) -> &mut Option<PathBuf> {
+        match format {
+            Format::Png => &mut self.png_folder,
+            Format::Mp4 => &mut self.mp4_folder,
+        }
+    }
+    fn capture_busy(&self) -> bool {
+        self.selection.is_some()
+            || self.saving
+            || self.configuring
+            || self.menu_open
+            || self.recording.active()
+    }
 }
 thread_local! {static LIVE:RefCell<Option<Live>>=const{RefCell::new(None)};}
 fn with<T>(f: impl FnOnce(&mut Live) -> T) -> Option<T> {
@@ -99,7 +124,10 @@ unsafe fn add_icon(main: HWND, app_icon: HICON) -> Result<()> {
     i.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     i.uCallbackMessage = TRAY;
     i.hIcon = app_icon;
-    put("TSCS  ·  範囲撮影 / 注釈", &mut i.szTip);
+    put(
+        with(|s| s.recording.tooltip()).unwrap_or("TSCS  ·  範囲撮影 / 注釈"),
+        &mut i.szTip,
+    );
     if Shell_NotifyIconW(NIM_ADD, &i).as_bool() {
         Ok(())
     } else {
@@ -159,7 +187,7 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
         Shortcuts::default()
     });
     let bindings = Bindings::startup(current, |s| Registration::acquire(main, s));
-    for s in [current.quick, current.annotate] {
+    for s in current.configured() {
         if !bindings.registered(s) {
             warnings.push(format!("{s} を登録できません。"));
         }
@@ -167,13 +195,18 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
     if !warnings.is_empty() {
         warnings.push("通知領域から撮影するか、「ショートカット設定」で変更してください。".into());
     }
-    let save_folder = save_folder::load().unwrap_or_else(|e| {
-        warnings.push(format!(
-            "PNG 保存の初期フォルダーを読み込めないため、Windows の既定の場所を使います。\n{}",
-            e.message()
-        ));
-        None
-    });
+    let mut load_folder = |format: Format| {
+        save_folder::load(format).unwrap_or_else(|e| {
+            warnings.push(format!(
+                "{} 保存の初期フォルダーを読み込めないため、Windows の既定の場所を使います。\n{}",
+                format.label(),
+                e.message()
+            ));
+            None
+        })
+    };
+    let png_folder = load_folder(Format::Png);
+    let mp4_folder = load_folder(Format::Mp4);
     let update_channel = Channel::load().unwrap_or_else(|e| {
         warnings.push(format!(
             "更新チャネルを読み込めないため、正式版だけを確認します。\n{}",
@@ -194,8 +227,10 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             saving: false,
             configuring: false,
             menu_open: false,
+            recording: recording::Recording::default(),
             bindings,
-            save_folder,
+            png_folder,
+            mp4_folder,
             update_channel,
             update_check: None,
         })
@@ -226,15 +261,9 @@ unsafe fn restore(previous: HWND) {
         let _ = SetForegroundWindow(previous);
     }
 }
-unsafe fn start(mode: Mode, previous: HWND) -> Result<()> {
-    let Some((main, overlay, peek, busy)) = with(|s| {
-        (
-            s.main,
-            s.overlay,
-            s.peek,
-            s.selection.is_some() || s.saving || s.configuring,
-        )
-    }) else {
+unsafe fn start(intent: Intent, previous: HWND) -> Result<()> {
+    let Some((main, overlay, peek, busy)) = with(|s| (s.main, s.overlay, s.peek, s.capture_busy()))
+    else {
         return Ok(());
     };
     if busy {
@@ -256,7 +285,7 @@ unsafe fn start(mode: Mode, previous: HWND) -> Result<()> {
             monitor: r,
             work,
             drag: Drag::new(w as u32, h as u32),
-            mode,
+            intent,
         })
     });
     if let Err(e) = SetWindowPos(
@@ -311,10 +340,10 @@ unsafe fn end_selection(release: Option<(i32, i32)>, restore_on_cancel: bool) ->
             Ok(())
         },
         || DwmFlush(),
-        |committed| capture::grab(s.monitor, committed),
+        Ok,
     );
-    let image = match captured {
-        Ok(Some(image)) => Rc::new(image),
+    let committed = match captured {
+        Ok(Some(committed)) => committed,
         Ok(None) => {
             if restore_on_cancel {
                 restore(prev);
@@ -326,8 +355,22 @@ unsafe fn end_selection(release: Option<(i32, i32)>, restore_on_cancel: bool) ->
             return Err(e);
         }
     };
+    let mode = match s.intent {
+        Intent::Record => {
+            restore(prev);
+            return recording::begin(main, s.monitor, committed);
+        }
+        Intent::Still(mode) => mode,
+    };
+    let image = match capture::grab(s.monitor, committed) {
+        Ok(image) => Rc::new(image),
+        Err(e) => {
+            restore(prev);
+            return Err(e);
+        }
+    };
     set_capture(image.clone());
-    if s.mode == Mode::Annotate {
+    if mode == Mode::Annotate {
         show_editor(main, peek)
     } else {
         match clipboard::copy(main, &image) {
@@ -369,7 +412,7 @@ pub unsafe fn save_editor(h: HWND) {
             return None;
         }
         s.saving = true;
-        Some(s.save_folder.clone())
+        Some(s.png_folder.clone())
     })
     .flatten() else {
         return;
@@ -405,22 +448,28 @@ fn save_selected(
     })?;
     Ok(true)
 }
-fn set_save_folder(folder: Option<PathBuf>) -> Result<()> {
-    save_folder::save(folder.as_deref()).map_err(|e| {
+fn set_save_folder(format: Format, folder: Option<PathBuf>) -> Result<()> {
+    save_folder::save(format, folder.as_deref()).map_err(|e| {
         Error::new(
             e.code(),
-            format!("PNG 保存の初期フォルダー設定を変更できませんでした。\n{e}"),
+            format!(
+                "{} 保存の初期フォルダー設定を変更できませんでした。\n{e}",
+                format.label()
+            ),
         )
     })?;
-    with(|s| s.save_folder = folder);
+    with(|s| *s.folder(format) = folder);
     Ok(())
 }
 
-unsafe fn configure_save_folder(h: HWND) -> Result<()> {
-    let initial = with(|s| s.save_folder.clone()).flatten();
-    if let Some(folder) = save_dialog::choose_folder(h, initial.as_deref())? {
-        set_save_folder(Some(folder))?;
-        tip(h, "PNG 保存の初期フォルダーを設定しました。");
+unsafe fn configure_save_folder(h: HWND, format: Format) -> Result<()> {
+    let initial = with(|s| s.folder(format).clone()).flatten();
+    if let Some(folder) = save_dialog::choose_folder(h, initial.as_deref(), format)? {
+        set_save_folder(format, Some(folder))?;
+        tip(
+            h,
+            &format!("{} 保存の初期フォルダーを設定しました。", format.label()),
+        );
     }
     Ok(())
 }
@@ -455,6 +504,7 @@ unsafe fn poll_update_check(h: HWND) {
             || s.configuring
             || s.menu_open
             || s.selection.is_some()
+            || s.recording.active()
             || !s.update_check.as_ref().is_some_and(JoinHandle::is_finished)
         {
             return None;
@@ -509,21 +559,31 @@ unsafe fn append_update_channels(menu: HMENU, channel: Channel, enabled: bool) -
     result
 }
 
+unsafe fn track_menu(h: HWND, m: HMENU) -> Result<usize> {
+    let mut p = POINT::default();
+    GetCursorPos(&mut p)?;
+    with(|s| s.menu_open = true);
+    let _ = SetForegroundWindow(h);
+    let choice =
+        TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0 as usize;
+    with(|s| s.menu_open = false);
+    let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
+    Ok(choice)
+}
+
 unsafe fn menu(h: HWND) -> Result<()> {
-    let Some((quick, annotate, channel, checking)) = with(|s| {
-        if s.saving || s.configuring || s.menu_open || s.selection.is_some() {
+    if with(|s| s.recording.active()) == Some(true) {
+        return recording::menu(h);
+    }
+    let Some((quick, annotate, record, channel, checking)) = with(|s| {
+        if s.capture_busy() {
             return None;
         }
-        let label = |key| {
-            if s.bindings.registered(key) {
-                format!("{key}")
-            } else {
-                format!("{key} (未登録)")
-            }
-        };
+        let keys = s.bindings.current;
         Some((
-            label(s.bindings.current.quick),
-            label(s.bindings.current.annotate),
+            s.bindings.label(keys.quick),
+            s.bindings.label(keys.annotate),
+            keys.record.map(|key| s.bindings.label(key)),
             s.update_channel,
             s.update_check.is_some(),
         ))
@@ -546,6 +606,8 @@ unsafe fn menu(h: HWND) -> Result<()> {
             EDIT,
             &HSTRING::from(format!("注釈付き撮影\t{annotate}")),
         )?;
+        let record = record.map_or_else(|| "範囲録画".to_owned(), |key| format!("範囲録画\t{key}"));
+        AppendMenuW(m, MF_STRING, RECORD, &HSTRING::from(record))?;
         let has = state(|_| ()).is_some();
         AppendMenuW(
             m,
@@ -573,6 +635,18 @@ unsafe fn menu(h: HWND) -> Result<()> {
             RESET_SAVE_FOLDER,
             w!("PNG 保存の初期フォルダーを解除"),
         )?;
+        AppendMenuW(
+            m,
+            MF_STRING,
+            SET_MP4_FOLDER,
+            w!("MP4 保存の初期フォルダーを設定…"),
+        )?;
+        AppendMenuW(
+            m,
+            MF_STRING,
+            RESET_MP4_FOLDER,
+            w!("MP4 保存の初期フォルダーを解除"),
+        )?;
         AppendMenuW(m, MF_SEPARATOR, 0, None)?;
         AppendMenuW(
             m,
@@ -586,17 +660,11 @@ unsafe fn menu(h: HWND) -> Result<()> {
         )?;
         append_update_channels(m, channel, !checking)?;
         AppendMenuW(m, MF_STRING, QUIT, w!("終了"))?;
-        let mut p = POINT::default();
-        GetCursorPos(&mut p)?;
-        with(|s| s.menu_open = true);
-        let _ = SetForegroundWindow(h);
-        let choice =
-            TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0 as usize;
-        with(|s| s.menu_open = false);
-        let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
+        let choice = track_menu(h, m)?;
         match choice {
-            QUICK => start(Mode::QuickCopy, previous)?,
-            EDIT => start(Mode::Annotate, previous)?,
+            QUICK => start(Intent::Still(Mode::QuickCopy), previous)?,
+            EDIT => start(Intent::Still(Mode::Annotate), previous)?,
+            RECORD => start(Intent::Record, previous)?,
             RECENT => {
                 if let Some(peek) = with(|s| {
                     s.previous = previous;
@@ -606,24 +674,28 @@ unsafe fn menu(h: HWND) -> Result<()> {
                 }
             }
             SAVE_RECENT if has => save_editor(h),
-            SETTINGS | SET_SAVE_FOLDER => {
+            SETTINGS | SET_SAVE_FOLDER | SET_MP4_FOLDER => {
                 if let Some(peek) = with(|s| {
                     s.configuring = true;
                     s.peek
                 }) {
                     hide_peek(peek);
-                    let result = if choice == SETTINGS {
-                        shortcut_dialog::show(h)
-                    } else {
-                        configure_save_folder(h)
+                    let result = match choice {
+                        SETTINGS => shortcut_dialog::show(h),
+                        SET_MP4_FOLDER => configure_save_folder(h, Format::Mp4),
+                        _ => configure_save_folder(h, Format::Png),
                     };
                     with(|s| s.configuring = false);
                     result?;
                 }
             }
             RESET_SAVE_FOLDER => {
-                set_save_folder(None)?;
-                tip(h, "PNG 保存の初期フォルダーを Windows に任せます。");
+                set_save_folder(Format::Png, None)?;
+                tip(h, "PNG 保存の初期フォルダーをピクチャに戻しました。");
+            }
+            RESET_MP4_FOLDER => {
+                set_save_folder(Format::Mp4, None)?;
+                tip(h, "MP4 保存の初期フォルダーをビデオに戻しました。");
             }
             CHECK_UPDATE if !checking => start_update_check(h, channel)?,
             CHANNEL_STABLE | CHANNEL_DEVELOPMENT if !checking => {
@@ -666,13 +738,25 @@ pub unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
         return Some(LRESULT(0));
     }
     match msg {
-        ALREADY_RUNNING => tip(h, "すでに通知領域で待機しています。"),
+        ALREADY_RUNNING => {
+            if with(|s| s.recording.active()) != Some(true) {
+                tip(h, "すでに通知領域で待機しています。");
+            }
+        }
         WM_TIMER if wp.0 == POLL_UPDATE => poll_update_check(h),
+        WM_TIMER if wp.0 == recording::POLL_RECORDING => recording::poll(h),
+        WM_DISPLAYCHANGE if with(|s| s.recording.active()) == Some(true) => recording::stop(h),
         WM_HOTKEY => {
-            if let Some(mode) = with(|s| s.bindings.mode(wp.0)).flatten() {
-                if let Err(e) = start(mode, GetForegroundWindow()) {
-                    error(h, e);
+            let action = with(|s| s.bindings.action(wp.0)).flatten();
+            let result = match action {
+                Some(ShortcutAction::Still(mode)) => {
+                    start(Intent::Still(mode), GetForegroundWindow())
                 }
+                Some(ShortcutAction::Record) => recording::shortcut(h, GetForegroundWindow()),
+                None => Ok(()),
+            };
+            if let Err(e) = result {
+                error(h, e);
             }
         }
         TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => {
