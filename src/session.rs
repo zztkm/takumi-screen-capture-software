@@ -10,6 +10,7 @@ mod selection;
 mod shortcut_dialog;
 mod targets;
 mod update;
+mod window_picker;
 use crate::{
     pixels::Pixels,
     platform::{
@@ -64,8 +65,11 @@ struct Live {
     main: HWND,
     overlay: HWND,
     peek: HWND,
+    window_overlay: HWND,
+    window_frame: HWND,
     previous: HWND,
     selection: Option<Selection>,
+    window_picker: Option<window_picker::Picker>,
     window_shot: Option<WindowShot>,
     app_icon: HICON,
     taskbar_created: u32,
@@ -88,6 +92,7 @@ impl Live {
     }
     fn capture_busy(&self) -> bool {
         self.selection.is_some()
+            || self.window_picker.is_some()
             || self.window_shot.is_some()
             || self.saving
             || self.configuring
@@ -161,6 +166,18 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             IDC_HAND,
         ),
+        (
+            w!("CaptureStudioWindowPicker"),
+            window_picker::proc,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+            IDC_CROSS,
+        ),
+        (
+            w!("CaptureStudioWindowFrame"),
+            window_picker::frame::proc,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            IDC_CROSS,
+        ),
     ] {
         if RegisterClassW(&WNDCLASSW {
             hInstance: ins,
@@ -189,6 +206,14 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
     }
     // Nonzero opacity keeps the whole overlay hittable for mouse input while the desktop stays live.
     SetLayeredWindowAttributes(windows[0], COLORREF(0), 96, LWA_ALPHA)?;
+    SetLayeredWindowAttributes(windows[2], COLORREF(0), 64, LWA_ALPHA)?;
+    // The frame's center is transparent, but its strokes are not dimmed with the input overlay.
+    SetLayeredWindowAttributes(
+        windows[3],
+        window_picker::frame::COLOR_KEY,
+        255,
+        LWA_COLORKEY,
+    )?;
     add_icon(main, app_icon)?;
     let mut warnings = Vec::new();
     let current = Shortcuts::load().unwrap_or_else(|e| {
@@ -232,8 +257,11 @@ pub unsafe fn init(main: HWND, ins: HINSTANCE, app_icon: HICON) -> Result<()> {
             main,
             overlay: windows[0],
             peek: windows[1],
+            window_overlay: windows[2],
+            window_frame: windows[3],
             previous: HWND::default(),
             selection: None,
+            window_picker: None,
             window_shot: None,
             app_icon,
             taskbar_created,
@@ -289,12 +317,15 @@ unsafe fn start(intent: Intent, kind: Kind, previous: HWND) -> Result<()> {
         );
         return Ok(());
     }
-    if kind != Kind::Rectangle {
-        let target = match kind {
-            Kind::Window => targets::pick_window(main),
-            Kind::Fullscreen => targets::pick_monitor(main),
-            Kind::Rectangle => unreachable!(),
-        };
+    if kind == Kind::Window {
+        let result = window_picker::start(intent, previous);
+        if result.is_err() {
+            restore(previous);
+        }
+        return result;
+    }
+    if kind == Kind::Fullscreen {
+        let target = targets::pick_monitor(main);
         restore(previous);
         let Some((target, work)) = target? else {
             return Ok(());
@@ -344,6 +375,14 @@ unsafe fn show_editor(main: HWND, peek: HWND) {
 unsafe fn finish(p: (i32, i32)) -> Result<()> {
     end_selection(Some(p), true)
 }
+unsafe fn hide_selection_overlay(h: HWND) -> Result<()> {
+    let _ = ShowWindow(h, SW_HIDE);
+    // ShowWindow returns previous visibility, not a success flag.
+    if IsWindowVisible(h).as_bool() {
+        return Err(Error::new(E_FAIL, "選択画面を閉じられませんでした"));
+    }
+    Ok(())
+}
 unsafe fn end_selection(release: Option<(i32, i32)>, restore_on_cancel: bool) -> Result<()> {
     // Remove selection first so reentrant capture/focus notifications cannot finish it again.
     let Some(Some((mut s, h, prev, main, peek))) = with(|l| {
@@ -356,19 +395,9 @@ unsafe fn end_selection(release: Option<(i32, i32)>, restore_on_cancel: bool) ->
     if GetCapture() == h {
         let _ = ReleaseCapture();
     }
-    let captured = s.drag.finish_with_capture(
-        release,
-        || {
-            let _ = ShowWindow(h, SW_HIDE);
-            // ShowWindow returns previous visibility, not a success flag.
-            if IsWindowVisible(h).as_bool() {
-                return Err(Error::new(E_FAIL, "範囲選択画面を閉じられませんでした"));
-            }
-            Ok(())
-        },
-        || DwmFlush(),
-        Ok,
-    );
+    let captured =
+        s.drag
+            .finish_with_capture(release, || hide_selection_overlay(h), || DwmFlush(), Ok);
     let committed = match captured {
         Ok(Some(committed)) => committed,
         Ok(None) => {
@@ -880,9 +909,10 @@ pub unsafe fn handle(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
         }
         WM_DESTROY => {
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon(h));
-            if let Some((o, p)) = with(|s| (s.overlay, s.peek)) {
-                let _ = DestroyWindow(o);
-                let _ = DestroyWindow(p);
+            if let Some(windows) = with(|s| [s.window_frame, s.window_overlay, s.overlay, s.peek]) {
+                for window in windows {
+                    let _ = DestroyWindow(window);
+                }
             }
             LIVE.with(|s| s.borrow_mut().take());
             return None;

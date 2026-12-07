@@ -27,11 +27,11 @@ pub(super) unsafe fn show_peek(h: HWND, work: RECT) {
     redraw(h);
     SetTimer(Some(h), 1, 4800, None);
 }
-fn point(lp: LPARAM) -> (i32, i32) {
+pub(super) fn point(lp: LPARAM) -> (i32, i32) {
     let v = lp.0 as u32;
     ((v as u16 as i16) as i32, ((v >> 16) as i16) as i32)
 }
-unsafe fn label(dc: HDC, r: RECT, text: &str) {
+pub(super) unsafe fn label(dc: HDC, r: RECT, text: &str) {
     let _ = FillRect(dc, &r, GetSysColorBrush(COLOR_INFOBK));
     let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
     let _ = SetTextColor(dc, COLORREF(GetSysColor(COLOR_INFOTEXT)));

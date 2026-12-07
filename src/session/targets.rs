@@ -1,5 +1,5 @@
 //! Tray choices for selecting a capture source, independent of how the result is used.
-use super::{tip, track_menu, Intent, Mode};
+use super::{track_menu, Intent, Mode};
 use crate::platform::capture::{self, ScreenArea, Target};
 use windows::{
     core::{Result, HSTRING},
@@ -71,37 +71,6 @@ unsafe fn choose<T>(owner: HWND, items: Vec<(T, String)>) -> Result<Option<T>> {
     result
 }
 
-fn window_label(title: &str) -> String {
-    let mut label: String = title
-        .trim()
-        .chars()
-        .take(72)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if title.trim().chars().nth(72).is_some() {
-        label.push('…');
-    }
-    label.replace('&', "&&")
-}
-
-pub(super) unsafe fn pick_window(owner: HWND) -> Result<Option<(Target, RECT)>> {
-    let items = capture::windows_for_capture()?
-        .into_iter()
-        .map(|(window, title)| (window, window_label(&title)))
-        .collect::<Vec<_>>();
-    if items.is_empty() {
-        tip(
-            owner,
-            "撮影できるウィンドウがありません。対象を開いてからやり直してください。",
-        );
-        return Ok(None);
-    }
-    let Some(window) = choose(owner, items)? else {
-        return Ok(None);
-    };
-    Ok(Some((Target::Window(window), window.work_area()?)))
-}
-
 pub(super) unsafe fn pick_monitor(owner: HWND) -> Result<Option<(Target, RECT)>> {
     let monitors = capture::monitors()?;
     let info = if monitors.len() == 1 {
@@ -148,14 +117,5 @@ mod tests {
         assert_eq!(decode(FIRST - 1), None);
         assert_eq!(decode(command(INTENTS.len(), 0)), None);
         assert_eq!(decode(0), None);
-    }
-
-    #[test]
-    fn window_titles_cannot_add_mnemonics_or_accelerators() {
-        assert_eq!(window_label("  A&B\tC\nD  "), "A&&B C D");
-        assert_eq!(
-            window_label(&"字".repeat(73)),
-            format!("{}…", "字".repeat(72))
-        );
     }
 }

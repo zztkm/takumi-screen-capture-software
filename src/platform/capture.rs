@@ -2,7 +2,7 @@ pub(super) mod graphics;
 mod window;
 
 pub use graphics::grab_window;
-pub use window::{windows_for_capture, Window};
+pub use window::{window_at, Window};
 
 use crate::pixels::{Pixels, Region};
 use tscs::drag::CaptureRegion;
