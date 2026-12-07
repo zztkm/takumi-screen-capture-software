@@ -10,6 +10,18 @@
 
 バージョンに `-dev` または `-dev.N` が付くものは開発版です。WinGet のパッケージ ID は `zztkm.TakumiScreenCaptureSoftware` を予定しています（未登録）。
 
+### SmartScreen の警告が出た場合
+
+TSCS のインストーラーは未署名のため、Microsoft Defender SmartScreen が「Windows によって PC が保護されました」と表示することがあります。公式の GitHub Releases からダウンロードし、ファイルの SHA-256 がリリースノートの値と一致する場合だけ続行してください。SHA-256 は、ダウンロード先のフォルダーで PowerShell の `Get-FileHash .\TSCS-Setup-x64.exe` を実行して確認できます。
+
+1. 赤い矢印が指す **詳細情報** をクリックします。
+
+   ![SmartScreen の「詳細情報」を指す赤い矢印](assets/install/smartscreen-more-info.png)
+
+2. アプリ名が `TSCS-Setup-x64.exe` であることを確認し、赤枠で囲んだ **実行** をクリックします。セットアップが開いたら画面の案内に従ってください。
+
+   ![SmartScreen の「実行」ボタンを囲む赤枠](assets/install/smartscreen-run-anyway.png)
+
 ## 更新を確認する
 
 通知領域の TSCS アイコン → **更新を確認…** を選ぶと、GitHub Releases で現在より新しい版を探します。新版があれば、確認してからブラウザーでリリースページを開けます。ダウンロードとインストールは手動です。
