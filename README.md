@@ -62,6 +62,14 @@ While selecting a window, **Alt+Tab** or **Win+Tab** temporarily hides the picke
 
 Press **Esc** or right-click to cancel rectangular or window selection. Press **Esc** to dismiss the monitor list. In the editor, use **1** for the arrow tool and **2** for the rectangle tool, **Ctrl+Z** to undo, **Tab** / **Shift+Tab** to move between controls, and **Space** / **Enter** to activate the focused button. **Compare with original** changes only the preview. Copies and PNG exports always include the full-size image and all committed annotations.
 
+## Copy a HEIC photo as an image
+
+After installation, right-click one photo in Explorer and choose **Send to → TSCS - Copy image** (on Windows 11, open **Show more options** first). Paste into a post on X with **Ctrl+V**. TSCS doesn't need to be running.
+
+- Download iCloud photos first if needed. HEIC decoding may require the Windows HEIF Image Extensions and HEVC Video Extensions.
+- Only pixels are copied, without photo metadata. The original is unchanged. Photos exceeding 128 MiB decoded are resized to 4096 px on the longer edge.
+- Command line: `tscs.exe --copy-image "C:\Photos\IMG_0001.HEIC"`.
+
 ## Change capture and recording shortcuts
 
 In the TSCS tray menu, select **Shortcut settings…**, choose the modifiers and key for **Copy region**, **Capture with annotations**, or **Start/stop recording**, and click **Save**. Changes take effect immediately and persist across restarts. To restore the defaults, select **Restore defaults** and then **Save**. Canceling leaves your settings unchanged.

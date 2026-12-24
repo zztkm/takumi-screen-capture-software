@@ -49,6 +49,8 @@ Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\tscs.exe"
 
+Name: "{userappdata}\Microsoft\Windows\SendTo\TSCS - Copy image"; Filename: "{app}\tscs.exe"; Parameters: "--copy-image"
+
 [Code]
 // AppMutex handles interactive sessions. Check silent sessions explicitly, including
 // Uninstall's generated QuietUninstallString, which only passes /SILENT.

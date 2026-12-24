@@ -346,6 +346,23 @@ unsafe fn run() -> Result<i32> {
 }
 fn main() {
     unsafe {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("--copy-image")) {
+            let result = match (args.next(), args.next()) {
+                (Some(path), None) => platform::photo::copy(std::path::Path::new(&path)),
+                _ => Err(Error::new(E_INVALIDARG, "画像を1枚だけ選択してください。")),
+            };
+            if let Err(e) = result {
+                let _ = MessageBoxW(
+                    None,
+                    &HSTRING::from(format!("画像をコピーできませんでした: {e}")),
+                    w!("TSCS"),
+                    MB_ICONERROR,
+                );
+                std::process::exit(1);
+            }
+            return;
+        }
         match run() {
             Ok(0) => {}
             Ok(code) => std::process::exit(code),
